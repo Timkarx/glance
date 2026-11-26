@@ -1,0 +1,13 @@
+{
+  "name": "opencode-glance-plugin",
+  "version": "0.1.0",
+  "type": "module",
+  "exports": {
+    ".": "./index.js",
+    "./rpc": "./rpc.js"
+  },
+  "dependencies": {
+    "@opencode/client": "^2.4.1",
+    "@opencode/plugin": "^2.4.1"
+  }
+}
