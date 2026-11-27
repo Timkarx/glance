@@ -8,6 +8,11 @@ local symbols = require("glance.symbols")
 local trace = require("glance.trace")
 local sessions = require("glance.sessions")
 local root = vim.fn.getcwd()
+local trace_line
+for line, text in ipairs(vim.fn.readfile(root .. "/lua/glance/trace.lua")) do
+  if text:find("function M.parse(", 1, true) then trace_line = line; break end
+end
+assert(trace_line)
 local index = vim.fn.tempname() .. "/sessions.json"
 sessions.path = function() return index end
 local symbol = assert(symbols.at_location(root .. "/tests/fixtures/symbols.lua", 3, 15, "utf-16"))
@@ -26,8 +31,8 @@ transport.request = function(directory, method, input, cb)
   } })
   elseif method == "ask" or method == "summarize" then return cb({ text = "Repo-aware answer." })
   elseif method == "trace" then return cb({
-    title = "Trace", nodes = { { id = "start", path = "tests/fixtures/symbols.lua",
-      line = 3, character = 15, name = "outer" } }, edges = {},
+    title = "Trace", nodes = { { id = "start", path = "lua/glance/trace.lua",
+      line = trace_line, character = 11, name = "M.parse" } }, edges = {},
   })
   elseif method == "askProject" then return cb({ answer = "A repository answer", files = {} }) end
   error("Unexpected request: " .. method)
@@ -46,7 +51,12 @@ vim.bo.modified = true
 ai.summarize(symbol, function(text) answer = text end, nil, conversation)
 assert(requests[3].method == "summarize" and requests[3].input.target.snapshot:find("outer", 1, true))
 vim.bo.modified = false
-ai.trace(symbol, "Follow run", conversation, function(text)
+ai.trace(symbol, "Follow run", conversation, function(text, err)
+  assert(not text and err == "Function traces exclude test files")
+end)
+assert(#requests == 3, "Test symbols must not start a trace request")
+local trace_symbol = assert(symbols.at_location(root .. "/lua/glance/trace.lua", trace_line, 11, "utf-16"))
+ai.trace(trace_symbol, "Follow run", conversation, function(text)
   assert(trace.parse(text, root))
 end)
 assert(requests[4].method == "trace" and requests[4].input.question == "Follow run")
@@ -59,36 +69,52 @@ ai.attach(restored, "ses_glance_test", function(ok) assert(ok) end)
 assert(restored.id == conversation.id)
 assert(requests[#requests].method == "sessionsAttach")
 
+local trace_root = vim.fn.tempname()
+vim.fn.mkdir(trace_root .. "/src", "p")
+vim.fn.mkdir(trace_root .. "/tests", "p")
+trace_root = assert(vim.uv.fs_realpath(trace_root))
+vim.fn.writefile(vim.fn.readfile(root .. "/tests/fixtures/symbols.lua"), trace_root .. "/src/symbols.lua")
+vim.fn.writefile(vim.fn.readfile(root .. "/tests/fixtures/other.lua"), trace_root .. "/src/other.lua")
+vim.fn.writefile(vim.fn.readfile(root .. "/tests/fixtures/other.lua"), trace_root .. "/tests/other.lua")
+assert(trace.is_test("tests/other.lua") and trace.is_test("src/thing.test.ts")
+  and trace.is_test("src/test_helper.py") and not trace.is_test("src/other.lua"))
 local graph = vim.json.encode({
   title = "dispatch to implementation",
   nodes = {
-    { id = "caller", path = "tests/fixtures/symbols.lua", line = 3,
+    { id = "caller", path = "src/symbols.lua", line = 3,
       character = 0, name = "Module.outer" },
-    { id = "dispatcher", path = "tests/fixtures/other.lua", line = 1,
+    { id = "dispatcher", path = "src/other.lua", line = 1,
       character = 0, name = "Service:remote" },
-    { id = "target", path = "tests/fixtures/other.lua", line = 2,
+    { id = "target", path = "src/other.lua", line = 2,
       character = 0, name = "Service.nested" },
+    { id = "test", path = "tests/other.lua", line = 1, character = 0, name = "remote" },
   },
   edges = {
     { from = "caller", to = "dispatcher", kind = "calls", reason = "dispatch" },
     { from = "dispatcher", to = "target", kind = "calls", reason = "indirect call" },
+    { from = "caller", to = "test", kind = "calls", reason = "test call" },
   },
 })
-local tree = assert(trace.parse(graph, root))
+local tree = assert(trace.parse(graph, trace_root))
+assert(#tree.children == 1 and #tree.children[1].children == 1)
 assert(tree.children[1].children[1].children[1].name == "nested")
 assert(tree.children[1].children[1].children[1].summary:find("unverified"))
-assert(not trace.parse("not JSON", root))
-assert(not trace.parse('{"nodes":[{"id":"bad","path":"../other.lua","line":1,"character":0}],"edges":[]}', root))
+assert(not trace.parse("not JSON", trace_root))
+assert(not trace.parse('{"nodes":[{"id":"bad","path":"../other.lua","line":1,"character":0}],"edges":[]}', trace_root))
+assert(not trace.parse(vim.json.encode({ nodes = {
+  { id = "only", path = "tests/other.lua", line = 1, character = 0, name = "remote" },
+}, edges = {} }), trace_root))
 local calls = require("glance.calls")
 local prepare, expand = calls.prepare, calls.expand
 calls.prepare = function(_, cb) cb({}) end
 calls.expand = function(_, _, cb)
-  cb({ { path = root .. "/tests/fixtures/other.lua", line = 1 } })
+  cb({ { path = trace_root .. "/src/other.lua", line = 1 } })
 end
 trace.verify(tree, function() end)
 assert(tree.children[1].children[1].verified)
 assert(not tree.children[1].children[1].children[1].verified)
 calls.prepare, calls.expand = prepare, expand
+vim.fn.delete(trace_root, "rf")
 
 -- The old Neovim index is read for migration but never deleted.
 assert(sessions.remember(root, "ses_older", "Old Glance"))
@@ -98,9 +124,15 @@ local original_select = vim.ui.select
 local choices
 vim.ui.select = function(options, _, cb)
   choices = options
-  cb(options[3]) -- existing server-backed session
+  for _, option in ipairs(options) do
+    if option.record and option.record.id == conversation.id then
+      return cb(option) -- existing server-backed session
+    end
+  end
+  error("Server-backed session is missing from the picker")
 end
-vim.api.nvim_win_set_cursor(0, { 3, 16 })
+vim.cmd("edit lua/glance/trace.lua")
+vim.api.nvim_win_set_cursor(0, { trace_line, 11 })
 glance.open()
 assert(choices and #choices == 4) -- new, import, server session, legacy session
 assert(vim.api.nvim_buf_get_lines(0, 0, 1, false)[1]:find("AI:" .. conversation.id:sub(-8), 1, true))

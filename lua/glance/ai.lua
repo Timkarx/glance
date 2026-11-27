@@ -93,6 +93,9 @@ end
 function M.trace(symbol, question, conversation, cb)
   local selected, err = target(symbol, conversation.directory)
   if not selected then return cb(nil, err) end
+  if require("glance.trace").is_test(selected.path) then
+    return cb(nil, "Function traces exclude test files")
+  end
   request(conversation, "trace", { target = selected, question = question }, function(output, problem)
     cb(output and vim.json.encode(output), problem)
   end)

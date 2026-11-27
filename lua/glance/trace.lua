@@ -2,6 +2,21 @@ local symbols = require("glance.symbols")
 
 local M = {}
 
+function M.is_test(path)
+  if type(path) ~= "string" then return false end
+  local normalized = "/" .. path:lower():gsub("\\", "/") .. "/"
+  for _, directory in ipairs({ "test", "tests", "__tests__", "spec", "specs", "e2e" }) do
+    if normalized:find("/" .. directory .. "/", 1, true) then return true end
+  end
+  local name = path:lower():gsub("\\", "/"):match("([^/]+)$") or ""
+  return name:match("%.test%.[^.]+$") ~= nil
+    or name:match("%.spec%.[^.]+$") ~= nil
+    or name:match("^test_") ~= nil
+    or name:match("^spec_") ~= nil
+    or name:match("_test%.[^.]+$") ~= nil
+    or name:match("_spec%.[^.]+$") ~= nil
+end
+
 local function within(root, path)
   return path:sub(1, #root + 1) == root .. "/"
 end
@@ -27,12 +42,14 @@ function M.parse(text, directory)
   local by_id, order, edges, incoming = {}, {}, {}, {}
   for _, item in ipairs(data.nodes) do
     if type(item) == "table" and type(item.id) == "string" and type(item.path) == "string"
+        and not M.is_test(item.path)
         and item.path:sub(1, 1) ~= "/" and type(item.line) == "number" and item.line >= 1
         and item.line % 1 == 0 and item.line <= 1000000 and type(item.character) == "number"
         and item.character >= 0 and item.character % 1 == 0 and item.character < 100000
         and not by_id[item.id] then
       local path = vim.uv.fs_realpath(directory .. "/" .. item.path)
-      if path and within(root, path) and vim.fn.filereadable(path) == 1 then
+      if path and within(root, path) and not M.is_test(path)
+          and vim.fn.filereadable(path) == 1 then
         local valid, symbol = pcall(symbols.at_location, path, item.line, item.character, "utf-16")
         if type(item.name) == "string" and (not valid or not symbol
             or not matches_name(item.name, symbol.name)) then
@@ -53,7 +70,7 @@ function M.parse(text, directory)
           if kind:find("function", 1, true) or kind:find("method", 1, true)
               or kind:find("constructor", 1, true) then
             by_id[item.id] = {
-              kind = "proposal", name = symbol.name, path = path,
+              kind = "proposal", name = symbol.name, type_label = symbol.type_label, path = path,
               line = symbol.name_row + 1, col = symbol.name_col,
               source = symbol, children = {},
             }
@@ -76,7 +93,7 @@ function M.parse(text, directory)
   local function build(id, visited, depth, reason)
     local symbol = by_id[id]
     local node = {
-      kind = symbol.kind, name = symbol.name, path = symbol.path,
+      kind = symbol.kind, name = symbol.name, type_label = symbol.type_label, path = symbol.path,
       line = symbol.line, col = symbol.col, source = symbol.source, children = {},
       proposed_reason = reason,
       summary = reason and ("AI-proposed connection (unverified): " .. reason) or nil,

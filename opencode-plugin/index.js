@@ -25,6 +25,15 @@ const inside = (root, path) => {
   return part !== "" && part !== ".." && !part.startsWith("../") && !isAbsolute(part)
 }
 
+export function isTestPath(path) {
+  const parts = path.replaceAll("\\", "/").toLowerCase().split("/")
+  const name = parts.at(-1) || ""
+  return parts.some((part) => ["test", "tests", "__tests__", "spec", "specs", "e2e"].includes(part))
+    || /\.(test|spec)\.[^.]+$/.test(name)
+    || /^(test_|spec_)/.test(name)
+    || /_(test|spec)\.[^.]+$/.test(name)
+}
+
 export async function resolveTarget(root, target) {
   if (!target || typeof target.path !== "string" || isAbsolute(target.path)) {
     throw new Error("Select a repository file")
@@ -172,10 +181,12 @@ export default Plugin.define({
       },
       trace: async ({ sessionID, question, target }, rpc) => {
         const file = await resolveTarget(root, target)
+        if (isTestPath(relative(root, file.path))) throw new Error("Function traces exclude test files")
         const text = await prompt(sessionID,
           `Propose a call trace for: ${question}\n${context(file)}\n`
           + "If a method is named in the request, follow it even when another method is selected. "
           + "Include dispatch into that method and relevant downstream calls; do not stop at its caller. "
+          + "Exclude all test files (including test/spec directories and test/spec filename patterns) from nodes. "
           + "Return ONLY JSON: {\"title\":\"title\",\"nodes\":[{\"id\":\"n1\",\"path\":\"repo/relative/path\","
           + "\"line\":1,\"character\":0,\"name\":\"function\"}],\"edges\":[{\"from\":\"n1\",\"to\":\"n2\","
           + "\"kind\":\"calls\",\"reason\":\"evidence\"}]}. Maximum 20 nodes and 40 edges. "
@@ -190,7 +201,11 @@ export default Plugin.define({
           if (typeof node.path !== "string" || !Number.isInteger(node.line)
               || !Number.isInteger(node.character) || typeof node.name !== "string") continue
           try {
-            await resolveTarget(root, { path: node.path, startLine: node.line, startCharacter: node.character })
+            if (isTestPath(node.path)) continue
+            const resolved = await resolveTarget(root, {
+              path: node.path, startLine: node.line, startCharacter: node.character,
+            })
+            if (isTestPath(relative(root, resolved.path))) continue
             nodes.push(node)
           } catch { /* Bad locations never become proposals. */ }
         }

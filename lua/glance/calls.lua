@@ -1,4 +1,5 @@
 local M = {}
+local symbols = require("glance.symbols")
 
 local function source_line(path, line)
   local buf = vim.fn.bufnr(path)
@@ -77,15 +78,26 @@ function M.references(symbol, cb)
     if err then return cb(nil, err) end
     local nodes = {}
     local definition_path = vim.api.nvim_buf_get_name(symbol.buf)
+    local seen = {}
+    local name_line = vim.api.nvim_buf_get_lines(
+      symbol.buf, symbol.name_row, symbol.name_row + 1, false)[1] or ""
+    local definition_col = vim.str_utfindex(
+      name_line, client.offset_encoding or "utf-16", symbol.name_col)
     for _, location in ipairs(locations) do
       if location.uri and location.uri:match("^file://") and location.range then
         local path = vim.uri_to_fname(location.uri)
         local line = location.range.start.line + 1
-        table.insert(nodes, { kind = "reference", name = symbol.name,
-          path = definition_path, line = symbol.name_row + 1, col = symbol.name_col,
-          site_path = path, site_line = line, site_col = location.range.start.character,
-          encoding = client.offset_encoding or "utf-16",
-          context = vim.trim(source_line(path, line)):sub(1, 100), children = {} })
+        local col = location.range.start.character
+        local key = path .. ":" .. line .. ":" .. col
+        if not seen[key] and not (path == definition_path
+            and line == symbol.name_row + 1 and col == definition_col) then
+          seen[key] = true
+          table.insert(nodes, { kind = "reference", name = symbol.name,
+            path = definition_path, line = symbol.name_row + 1, col = symbol.name_col,
+            site_path = path, site_line = line, site_col = col,
+            encoding = client.offset_encoding or "utf-16",
+            context = vim.trim(source_line(path, line)):sub(1, 100), children = {} })
+        end
       end
     end
     cb(nodes)
@@ -122,7 +134,8 @@ function M.expand(entry, direction, cb)
         local path = vim.uri_to_fname(item.uri)
         local site_path = vim.uri_to_fname(site_uri)
         local site_line = site.start.line + 1
-        table.insert(nodes, { kind = "call", name = item.name, path = path,
+        table.insert(nodes, { kind = "call", name = item.name,
+          type_label = symbols.lsp_kind(item.kind) or "call", path = path,
           line = definition.start.line + 1, col = definition.start.character,
           site_path = site_path, site_line = site_line, site_col = site.start.character,
           context = vim.trim(source_line(site_path, site_line)):sub(1, 100),

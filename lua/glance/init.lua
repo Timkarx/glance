@@ -11,6 +11,7 @@ local state
 local opening = 0
 local ns = vim.api.nvim_create_namespace("glance")
 local jump_ns = vim.api.nvim_create_namespace("glance_jump")
+local selection_ns = vim.api.nvim_create_namespace("glance_selection")
 local highlighted
 local prompt_win
 local config = { width = 52, max_depth = 3, max_results = 30 }
@@ -51,24 +52,30 @@ local function render()
   if not valid() then return end
   local previous = state.entries and state.entries[vim.api.nvim_win_get_cursor(state.win)[1]]
   local lines, entries = {}, {}
-  local function add(text, node, primary, relation, role, detail)
+  local function add(text, node, primary, relation, role, detail, label_start)
     lines[#lines + 1] = text
-    entries[#lines] = { node = node, primary = primary, relation = relation, role = role, detail = detail }
+    entries[#lines] = { node = node, primary = primary, relation = relation, role = role,
+      detail = detail, label_start = label_start }
   end
   add("Glance " .. state.active .. "/" .. #state.trees .. " " .. state.trees[state.active].name
     .. "  AI:" .. (state.conversation.id and state.conversation.id:sub(-8) or "new")
-    .. "  [/] trees  S sessions  <CR> use  d def  a ask  t trace  s summary  v preview  q quit", nil)
+    .. "  [/] trees  S sessions  <CR> preview / again jump  d def  a ask  t trace  s summary  v preview  q quit", nil)
   local function visit(node, depth, inherited_relation)
     local relation = node.relation or inherited_relation
     local label = node.name
     if node.kind == "call" or node.kind == "reference" then
-      label = label .. "  " .. vim.fn.fnamemodify(node.path, ":.") .. ":" .. node.line
-        .. " ← " .. vim.fn.fnamemodify(node.site_path, ":.") .. ":" .. node.site_line
       if node.context ~= "" then label = label .. "  " .. node.context end
+      if node.external then label = label .. "  (dependency; not expanded)" end
     end
-    local prefix = string.rep("  ", depth)
-      .. (node.relation and "" or node.kind == "section" and "◆ " or "• ")
-    add(prefix .. label, node, true, relation)
+    local kind
+    if node.kind == "reference" then kind = "use"
+    elseif node.kind == "file" then kind = "file"
+    elseif node.kind == "proposal" then
+      kind = (node.verified and "verified " or "proposed ") .. (node.type_label or "function")
+    elseif node.kind == "call" then kind = node.type_label or "call"
+    elseif node.kind ~= "section" then kind = node.type_label or "symbol" end
+    local prefix = string.rep("  ", depth) .. (kind and kind .. "  " or "")
+    add(prefix .. label, node, true, relation, nil, nil, #prefix)
     local function markdown_message(text, marker, role)
       local message_prefix = string.rep("  ", depth + 1) .. marker
       for _, segment in ipairs(markdown.render(text, message_prefix, vim.api.nvim_win_get_width(state.win))) do
@@ -134,7 +141,7 @@ local function render()
         end
       end
     elseif node and entry.primary then
-      local start = (lines[line]:find(node.name, 1, true) or 1) - 1
+      local start = (lines[line]:find(node.name, (entry.label_start or 0) + 1, true) or 1) - 1
       local group = node.kind == "proposal" and (node.verified and "GlanceVerified" or "GlanceProposal")
         or node.kind == "section" and not node.relation and "GlanceSection"
         or entry.relation == "outgoing" and "GlanceOutgoing"
@@ -156,6 +163,23 @@ local function render()
       end
     end
   end
+  vim.api.nvim_buf_clear_namespace(state.buf, selection_ns, 0, -1)
+  if state.preview then
+    local entry = entries[state.preview.line]
+    if entry and entry.node == state.preview.node and entry.primary then
+      vim.api.nvim_buf_set_extmark(state.buf, selection_ns, state.preview.line - 1, 0, {
+        line_hl_group = "GlanceSelected",
+      })
+    else
+      state.preview = nil
+    end
+  end
+end
+
+local function clear_preview()
+  if not valid() then return end
+  state.preview = nil
+  vim.api.nvim_buf_clear_namespace(state.buf, selection_ns, 0, -1)
 end
 
 local function selected()
@@ -196,7 +220,7 @@ local function preview()
   vim.keymap.set("n", "<Esc>", close, { buffer = buf })
 end
 
-local function navigate(node, use)
+local function navigate(node, use, focus)
   if not node or node.kind == "section" then return end
   local path, row, col, encoding
   if use and node.site_path then
@@ -217,10 +241,11 @@ local function navigate(node, use)
     end
   end
   if not target or not vim.api.nvim_win_is_valid(target) then return end
-  vim.api.nvim_set_current_win(target)
-  local ok, err = pcall(vim.cmd.edit, vim.fn.fnameescape(path))
+  local ok, err = pcall(vim.api.nvim_win_call, target, function()
+    vim.cmd.edit(vim.fn.fnameescape(path))
+  end)
   if not ok then return notify(tostring(err)) end
-  local buf = vim.api.nvim_get_current_buf()
+  local buf = vim.api.nvim_win_get_buf(target)
   if encoding then
     local text = vim.api.nvim_buf_get_lines(buf, row - 1, row, false)[1] or ""
     col = vim.str_byteindex(text, encoding, col)
@@ -235,6 +260,8 @@ local function navigate(node, use)
     line_hl_group = "GlanceJumpLine", priority = 200,
   })
   highlighted = buf
+  if focus then vim.api.nvim_set_current_win(target) end
+  return true
 end
 
 local function project_directory(path)
@@ -269,11 +296,13 @@ local function section(node, title, children, relation)
   return child
 end
 
-local function populate(node, depth, ancestors)
+local function populate(node, depth, ancestors, direction_only)
   if not valid() or depth >= config.max_depth then return end
   local symbol = symbol_for(node)
   if symbol then
-    node.children = symbols.children(symbol)
+    node.children = vim.tbl_filter(function(child)
+      return not trace.is_test(vim.api.nvim_buf_get_name(child.buf))
+    end, symbols.children(symbol))
     while #node.children > config.max_results do table.remove(node.children) end
     if depth + 1 < config.max_depth then
       for _, child in ipairs(node.children) do populate(child, depth + 1, ancestors) end
@@ -288,19 +317,32 @@ local function populate(node, depth, ancestors)
       if state ~= current or not valid() then return end
       if err or not children or #children == 0 then return end
       local visible = {}
-      for index, child in ipairs(children or {}) do
-        if index > config.max_results then break end
-        visible[#visible + 1] = child
+      local seen = {}
+      for _, child in ipairs(children) do
+        local key = table.concat({ child.path or "", child.line or "",
+          child.site_path or "", child.site_line or "", child.site_col or "" }, ":")
+        if not seen[key] and not trace.is_test(child.path)
+            and not trace.is_test(child.site_path) then
+          seen[key] = true
+          if child.kind == "call" then
+            local root = current.conversation.directory
+            child.external = child.path:sub(1, #root + 1) ~= root .. "/"
+              or child.path:find("/node_modules/", 1, true) ~= nil
+          end
+          visible[#visible + 1] = child
+          if #visible >= config.max_results then break end
+        end
       end
-      local label = (direction == "outgoing" and "↓ " or "↑ ") .. #visible
+      if #visible == 0 then return end
+      local label = (direction == "outgoing" and "calls (" or "called by (") .. #visible .. ")"
       local group = section(node, label, visible, direction)
       if depth + 2 < config.max_depth then
         for _, child in ipairs(group.children) do
           local key = child.path .. ":" .. child.line
-          if child.kind == "call" and not ancestry[key] then
+          if child.kind == "call" and not child.external and not ancestry[key] then
             local next_ancestors = vim.tbl_extend("force", {}, ancestry)
             next_ancestors[key] = true
-            populate(child, depth + 2, next_ancestors)
+            populate(child, depth + 2, next_ancestors, direction)
           end
         end
       end
@@ -309,9 +351,13 @@ local function populate(node, depth, ancestors)
   if node.kind == "symbol" and symbol then
     calls.references(symbol, function(found, err)
       if state ~= current or not valid() then return end
-      if not err then
-        local group = section(node, "References")
-        for index, child in ipairs(found) do
+      if not err and found and #found > 0 then
+        local visible = vim.tbl_filter(function(child)
+          return not trace.is_test(child.path) and not trace.is_test(child.site_path)
+        end, found)
+        if #visible == 0 then return end
+        local group = section(node, "references (" .. math.min(#visible, config.max_results) .. ")")
+        for index, child in ipairs(visible) do
           if index > config.max_results then break end
           group.children[#group.children + 1] = child
         end
@@ -321,9 +367,11 @@ local function populate(node, depth, ancestors)
   end
   local function directions(entry)
     for _, direction in ipairs({ "outgoing", "incoming" }) do
-      fill(direction, function(cb)
-        calls.expand(entry, direction, cb)
-      end, ancestors)
+      if not direction_only or direction == direction_only then
+        fill(direction, function(cb)
+          calls.expand(entry, direction, cb)
+        end, ancestors)
+      end
     end
   end
   if node.entry then
@@ -367,15 +415,18 @@ local function choose_session(current, auto)
     if not known[record.id] then records[#records + 1] = record end
   end
   if auto and #records == 0 then current.session_selecting = false; return end
-  table.sort(records, function(a, b) return (a.updated or 0) > (b.updated or 0) end)
+  local function timestamp(record)
+    local value = record.updated or 0
+    return value > 100000000000 and value / 1000 or value
+  end
+  table.sort(records, function(a, b) return timestamp(a) > timestamp(b) end)
   local options = {
     { label = "New Glance session", new = true },
     { label = "Attach existing OpenCode session ID…", import = true },
   }
   for _, record in ipairs(records) do
     options[#options + 1] = {
-      label = os.date("%Y-%m-%d", (record.updated or 0) > 100000000000
-          and math.floor(record.updated / 1000) or (record.updated or 0)) .. "  "
+      label = os.date("%Y-%m-%d", math.floor(timestamp(record))) .. "  "
         .. (record.title or "Glance") .. "  (" .. record.id:sub(-8) .. ")",
       record = record,
     }
@@ -483,8 +534,32 @@ local function show(root, origin, directory)
   vim.keymap.set("n", "[", function() switch(-1) end, { buffer = view, nowait = true })
   vim.keymap.set("n", "q", M.close, { buffer = view })
   vim.keymap.set("n", "<Esc>", M.close, { buffer = view })
-  vim.keymap.set("n", "<CR>", function() navigate(selected(), true) end, { buffer = view })
-  vim.keymap.set("n", "d", function() navigate(selected(), false) end, { buffer = view })
+  vim.keymap.set("n", "<CR>", function()
+    local line = vim.api.nvim_win_get_cursor(win)[1]
+    local node = selected()
+    if not node or node.kind == "section" then return end
+    if current.preview and current.preview.node == node and current.preview.line == line then
+      if navigate(node, true, true) then clear_preview() end
+    elseif navigate(node, true, false) then
+      clear_preview()
+      current.preview = { node = node, line = line }
+      vim.api.nvim_buf_set_extmark(view, selection_ns, line - 1, 0, {
+        line_hl_group = "GlanceSelected",
+      })
+    end
+  end, { buffer = view })
+  vim.keymap.set("n", "d", function()
+    if navigate(selected(), false, true) then clear_preview() end
+  end, { buffer = view })
+  vim.api.nvim_create_autocmd("CursorMoved", {
+    buffer = view,
+    callback = function()
+      if state == current and current.preview
+          and vim.api.nvim_win_get_cursor(win)[1] ~= current.preview.line then
+        clear_preview()
+      end
+    end,
+  })
   vim.keymap.set("n", "v", preview, { buffer = view })
   vim.keymap.set("n", "S", function() choose_session(current) end, { buffer = view })
   vim.keymap.set("n", "s", function()
@@ -574,8 +649,7 @@ local function show(root, origin, directory)
   render()
   vim.api.nvim_win_set_cursor(win, { 2, 0 })
   if root then
-    local key = vim.api.nvim_buf_get_name(root.buf) .. ":" .. root.name_row
-    populate(root, 0, { [key] = true })
+    populate(root, 0, { [vim.api.nvim_buf_get_name(root.buf) .. ":" .. (root.name_row + 1)] = true })
   end
   -- Session listing is asynchronous; opening the LSP tree does not depend on OpenCode.
   choose_session(current, true)
@@ -674,6 +748,9 @@ function M.open()
   if valid() and origin == state.win then origin = state.origin end
   if not vim.api.nvim_win_is_valid(origin) then return end
   local buf = vim.api.nvim_win_get_buf(origin)
+  if trace.is_test(vim.api.nvim_buf_get_name(buf)) then
+    return notify("Function trees exclude test files")
+  end
   local cursor = vim.api.nvim_win_get_cursor(origin)
   local row, col = cursor[1] - 1, cursor[2]
   if symbols.is_reference(buf, row, col) then
@@ -681,6 +758,9 @@ function M.open()
       if token ~= opening or not vim.api.nvim_win_is_valid(origin) then return end
       root = root or symbols.at_token(buf, row, col)
       if not root then return notify("No symbol at cursor") end
+      if trace.is_test(vim.api.nvim_buf_get_name(root.buf)) then
+        return notify("Function trees exclude test files")
+      end
       root.site_path = vim.api.nvim_buf_get_name(buf)
       root.site_line, root.site_col = row + 1, col
       show(root, origin)
@@ -701,6 +781,7 @@ function M.setup(opts)
   vim.api.nvim_set_hl(0, "GlanceIncoming", { default = true, fg = "#FFB86C", bold = true })
   vim.api.nvim_set_hl(0, "GlanceLocation", { default = true, link = "Comment" })
   vim.api.nvim_set_hl(0, "GlanceJumpLine", { default = true, link = "Visual" })
+  vim.api.nvim_set_hl(0, "GlanceSelected", { default = true, link = "Visual" })
   vim.api.nvim_set_hl(0, "GlanceQuestion", { default = true, link = "Statement" })
   vim.api.nvim_set_hl(0, "GlanceAnswer", { default = true, link = "Normal" })
   vim.api.nvim_set_hl(0, "GlanceError", { default = true, link = "DiagnosticError" })

@@ -1,13 +1,19 @@
 vim.opt.runtimepath:append(vim.fn.getcwd())
 require("glance.ai").list = function(_, cb) cb({}) end
-vim.cmd("edit tests/fixtures/symbols.lua")
+local fixture_dir = vim.fn.getcwd() .. "/glance-fixture-" .. vim.fn.getpid()
+vim.fn.mkdir(fixture_dir, "p")
+for _, name in ipairs({ "symbols.lua", "other.lua" }) do
+  vim.fn.writefile(vim.fn.readfile("tests/fixtures/" .. name), fixture_dir .. "/" .. name)
+end
+vim.cmd("edit " .. vim.fn.fnameescape(fixture_dir .. "/symbols.lua"))
 vim.bo.filetype = "lua"
 
 local symbols = require("glance.symbols")
 local path = vim.api.nvim_buf_get_name(0)
-local other = vim.fn.getcwd() .. "/tests/fixtures/other.lua"
+local other = fixture_dir .. "/other.lua"
 local uri = vim.uri_from_fname(path)
 local other_uri = vim.uri_from_fname(other)
+local test_uri = vim.uri_from_fname(vim.fn.getcwd() .. "/tests/fixtures/other.lua")
 local original_clients = vim.lsp.get_clients
 local empty_calls, empty_responses, empty_done = false, 0, false
 local client = {
@@ -17,11 +23,15 @@ local client = {
     if method == "textDocument/definition" then
       cb(nil, { uri = uri, range = { start = { line = 0, character = 6 } } })
     elseif method == "textDocument/references" then
-      cb(nil, { { uri = other_uri, range = { start = { line = 4, character = 9 } } } })
+      cb(nil, {
+        { uri = other_uri, range = { start = { line = 4, character = 9 } } },
+        { uri = other_uri, range = { start = { line = 4, character = 9 } } },
+        { uri = test_uri, range = { start = { line = 4, character = 9 } } },
+      })
     elseif method == "textDocument/prepareCallHierarchy" then
       if params.position.line == 0 then cb(nil, {})
       else
-        cb(nil, { { name = "outer", uri = uri,
+        cb(nil, { { name = "outer", kind = 12, uri = uri,
           selectionRange = { start = { line = 2, character = 15 } } } })
       end
     elseif method == "callHierarchy/outgoingCalls" then
@@ -31,7 +41,10 @@ local client = {
         if empty_responses == 2 then vim.schedule(function() empty_done = true end) end
         return
       end
-      cb(nil, { { to = { name = "remote", uri = other_uri,
+      cb(nil, { { to = { name = "remote", kind = 12, uri = test_uri,
+        selectionRange = { start = { line = 0, character = 15 } },
+        range = { start = { line = 0, character = 0 } } },
+        fromRanges = { { start = { line = 3, character = 9 } } } }, { to = { name = "remote", kind = 12, uri = other_uri,
         selectionRange = { start = { line = 0, character = 15 } },
         range = { start = { line = 0, character = 0 } } },
         fromRanges = { { start = { line = 3, character = 9 } } } } })
@@ -42,7 +55,10 @@ local client = {
         if empty_responses == 2 then vim.schedule(function() empty_done = true end) end
         return
       end
-      cb(nil, { { from = { name = "remote", uri = other_uri,
+      cb(nil, { { from = { name = "remote", kind = 12, uri = test_uri,
+        selectionRange = { start = { line = 0, character = 15 } },
+        range = { start = { line = 0, character = 0 } } },
+        fromRanges = { { start = { line = 4, character = 9 } } } }, { from = { name = "remote", kind = 12, uri = other_uri,
         selectionRange = { start = { line = 0, character = 15 } },
         range = { start = { line = 0, character = 0 } } },
         fromRanges = { { start = { line = 4, character = 9 } } } } })
@@ -63,27 +79,52 @@ end
 
 -- A variable use resolves to its declaration, and references across files open by default.
 vim.api.nvim_win_set_cursor(0, { 4, 10 })
+local origin = vim.api.nvim_get_current_win()
 glance.open()
-wait_for("References")
-wait_for("other.lua")
+wait_for("references (1)")
+wait_for("return nested()")
 local view = vim.api.nvim_get_current_win()
 for _, mapping in ipairs(vim.api.nvim_buf_get_keymap(0, "n")) do
   assert(mapping.lhs ~= "l" and mapping.lhs ~= "o" and mapping.lhs ~= "i")
 end
 local lines = vim.api.nvim_buf_get_lines(0, 0, -1, false)
+local mentions = 0
+for _, line in ipairs(lines) do
+  if line:find("use  VALUE", 1, true) then mentions = mentions + 1 end
+end
+assert(mentions == 1, "duplicate references should not appear in the tree")
+assert(not table.concat(lines, "\n"):find("other.lua:", 1, true))
 assert(lines[2]:find("VALUE"))
+assert(lines[2]:find("variable  VALUE", 1, true), lines[2])
 local reference_line
 for i, line in ipairs(lines) do
-  if line:find("other.lua") then reference_line = i; break end
+  if line:find("use  VALUE", 1, true) then reference_line = i; break end
 end
 assert(reference_line)
 vim.api.nvim_win_set_cursor(view, { reference_line, 0 })
 vim.api.nvim_feedkeys("\r", "x", false)
-assert(vim.wait(100, function() return vim.api.nvim_buf_get_name(0) == other end))
-assert(vim.api.nvim_win_get_cursor(0)[1] == 5)
-local marks = vim.api.nvim_buf_get_extmarks(0, vim.api.nvim_get_namespaces().glance_jump,
+assert(vim.api.nvim_get_current_win() == view)
+assert(vim.api.nvim_buf_get_name(vim.api.nvim_win_get_buf(origin)) == other)
+assert(vim.api.nvim_win_get_cursor(origin)[1] == 5)
+local selection = vim.api.nvim_buf_get_extmarks(0, vim.api.nvim_get_namespaces().glance_selection,
+  0, -1, { details = true })
+assert(selection[1] and selection[1][2] == reference_line - 1
+  and selection[1][4].line_hl_group == "GlanceSelected")
+local marks = vim.api.nvim_buf_get_extmarks(vim.api.nvim_win_get_buf(origin),
+  vim.api.nvim_get_namespaces().glance_jump,
   0, -1, { details = true })
 assert(marks[1] and marks[1][2] == 4 and marks[1][4].line_hl_group == "GlanceJumpLine")
+vim.api.nvim_win_set_cursor(view, { 2, 0 })
+vim.api.nvim_exec_autocmds("CursorMoved", { buffer = vim.api.nvim_win_get_buf(view) })
+assert(#vim.api.nvim_buf_get_extmarks(vim.api.nvim_win_get_buf(view),
+  vim.api.nvim_get_namespaces().glance_selection, 0, -1, {}) == 0)
+vim.api.nvim_win_set_cursor(view, { reference_line, 0 })
+vim.api.nvim_feedkeys("\r", "x", false)
+assert(vim.api.nvim_get_current_win() == view)
+vim.api.nvim_feedkeys("\r", "x", false)
+assert(vim.api.nvim_get_current_win() == origin)
+assert(#vim.api.nvim_buf_get_extmarks(vim.api.nvim_win_get_buf(view),
+  vim.api.nvim_get_namespaces().glance_selection, 0, -1, {}) == 0)
 vim.api.nvim_set_current_win(view)
 vim.api.nvim_win_set_cursor(view, { reference_line, 0 })
 vim.api.nvim_feedkeys("d", "x", false)
@@ -97,8 +138,8 @@ glance.close()
 -- The function's call sections are populated without expanding or toggling anything.
 vim.api.nvim_win_set_cursor(0, { 3, 16 })
 glance.open()
-wait_for("↓ 1")
-wait_for("↑ 1")
+wait_for("calls (1)")
+wait_for("called by (1)")
 wait_for("remote")
 lines = vim.api.nvim_buf_get_lines(0, 0, -1, false)
 local groups = {}
@@ -111,17 +152,20 @@ for _, mark in ipairs(vim.api.nvim_buf_get_extmarks(0, vim.api.nvim_get_namespac
 end
 assert(groups.GlanceOutgoing and groups.GlanceIncoming)
 for i, line in ipairs(lines) do
-  if line:find("↓ 1", 1, true) and lines[i + 1] and lines[i + 1]:find("remote") then
+  if line:find("calls (1)", 1, true) and lines[i + 1] and lines[i + 1]:find("remote") then
     assert(colored[i + 1].GlanceOutgoing)
-  elseif line:find("↑ 1", 1, true) and lines[i + 1] and lines[i + 1]:find("remote") then
+  elseif line:find("called by (1)", 1, true) and lines[i + 1] and lines[i + 1]:find("remote") then
     assert(colored[i + 1].GlanceIncoming)
   end
 end
+assert(table.concat(lines, "\n"):find("function  outer", 1, true))
+assert(table.concat(lines, "\n"):find("function  remote", 1, true))
 local call_line
 for i, line in ipairs(lines) do
-  if line:find("remote") and line:find("←") then call_line = i; break end
+  if line:find("function  remote", 1, true) then call_line = i; break end
 end
 assert(call_line)
+assert(not table.concat(lines, "\n"):find(" ← ", 1, true))
 view = vim.api.nvim_get_current_win()
 vim.api.nvim_win_set_cursor(view, { call_line, 0 })
 vim.api.nvim_feedkeys("d", "x", false)
@@ -129,6 +173,9 @@ assert(vim.wait(100, function() return vim.api.nvim_buf_get_name(0) == other end
 assert(vim.api.nvim_win_get_cursor(0)[1] == 1)
 vim.api.nvim_set_current_win(view)
 vim.api.nvim_win_set_cursor(view, { call_line, 0 })
+vim.api.nvim_feedkeys("\r", "x", false)
+assert(vim.api.nvim_get_current_win() == view)
+assert(vim.api.nvim_win_get_cursor(origin)[1] == 4)
 vim.api.nvim_feedkeys("\r", "x", false)
 assert(vim.wait(100, function() return vim.api.nvim_buf_get_name(0) == path end))
 assert(vim.api.nvim_win_get_cursor(0)[1] == 4)
@@ -141,7 +188,7 @@ glance.open()
 assert(vim.wait(500, function() return empty_done end))
 lines = vim.api.nvim_buf_get_lines(0, 0, -1, false)
 for _, line in ipairs(lines) do
-  assert(not line:find("↓", 1, true) and not line:find("↑", 1, true))
+  assert(not line:find("calls (", 1, true) and not line:find("called by (", 1, true))
 end
 glance.close()
 
@@ -168,7 +215,7 @@ ai.summarize = original_summary
 glance.close()
 
 -- Questions and follow-ups appear inline and keep separate per-symbol histories.
-vim.cmd("edit tests/fixtures/other.lua")
+vim.cmd("edit " .. vim.fn.fnameescape(other))
 vim.bo.filetype = "lua"
 vim.api.nvim_win_set_cursor(0, { 1, 16 })
 glance.open()
@@ -229,7 +276,7 @@ end
 lines = vim.api.nvim_buf_get_lines(0, 0, -1, false)
 local nested_line
 for i, line in ipairs(lines) do
-  if line:find("nested", 1, true) and line:find("•", 1, true) then nested_line = i; break end
+  if line:find("function  nested", 1, true) then nested_line = i; break end
 end
 assert(nested_line)
 vim.api.nvim_win_set_cursor(0, { nested_line, 0 })
@@ -255,7 +302,13 @@ ai.ask(symbol, "Follow-up?", {}, function(answer) result = answer end, nil,
 assert(vim.wait(100, function() return result ~= nil end))
 assert(result == "Answer.")
 assert(submitted.method == "ask" and submitted.input.question == "Follow-up?")
-assert(submitted.input.target.path == "tests/fixtures/other.lua")
+assert(submitted.input.target.path == vim.fn.fnamemodify(other, ":."))
 assert(submitted.input.target.snapshot == nil)
 transport.request = original_request
+vim.cmd("edit tests/fixtures/symbols.lua")
+local excluded = vim.api.nvim_get_current_win()
+glance.open()
+assert(vim.api.nvim_get_current_win() == excluded and vim.bo.filetype ~= "glance",
+  "Opening a test file must not create a function tree")
+vim.fn.delete(fixture_dir, "rf")
 print("glance smoke test passed")
