@@ -18,4 +18,16 @@ for _, line in ipairs(rendered) do
 end
 assert(#marks == 2 and marks[1].group == "GlanceMarkdownStrong"
   and marks[2].group == "GlanceMarkdownInlineCode", vim.inspect({ rendered = rendered, marks = marks }))
+local bold = markdown.render("** something very long in bold **", "", 12)
+assert(#bold > 1)
+for _, line in ipairs(bold) do
+  assert(vim.fn.strdisplaywidth(line.text) <= 12)
+end
+local bold_mark = false
+for _, line in ipairs(bold) do
+  for _, mark in ipairs(line.marks) do
+    if mark.group == "GlanceMarkdownStrong" then bold_mark = true end
+  end
+end
+assert(bold_mark)
 print("glance markdown test passed")

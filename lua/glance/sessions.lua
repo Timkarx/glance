@@ -82,4 +82,14 @@ function M.remember(directory, id, title)
   return save(data)
 end
 
+function M.forget(directory, id)
+  local data, err = load()
+  if not data then return nil, err end
+  local root = canonical(directory)
+  data.entries = vim.tbl_filter(function(entry)
+    return entry.directory ~= root or entry.id ~= id
+  end, data.entries)
+  return save(data)
+end
+
 return M

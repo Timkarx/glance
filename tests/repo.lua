@@ -1,82 +1,53 @@
 vim.opt.runtimepath:append(vim.fn.getcwd())
-vim.cmd("edit tests/fixtures/symbols.lua")
-local root = vim.fn.getcwd()
-local repo = require("glance.repo")
-local answer, files = repo.parse(vim.json.encode({
-  answer = "See the implementation.",
-  files = {
-    { path = "tests/fixtures/other.lua", line = 1 },
-    { path = "tests/fixtures/other.lua", line = 1 },
-    { path = "tests/fixtures/other.lua", line = 100 },
-    { path = "../outside.lua", line = 1 },
-    { path = "/etc/passwd", line = 1 },
-  },
-}), root)
-assert(answer == "See the implementation." and #files == 1)
-assert(files[1].path == root .. "/tests/fixtures/other.lua" and files[1].line == 1)
-local plain, none = repo.parse("Plain reply", root)
-assert(plain == "Plain reply" and #none == 0)
-
-local ai = require("glance.ai")
-local transport = require("glance.transport")
-local original_request = transport.request
-local submitted
-transport.request = function(_, method, input, cb)
-  if method == "sessionsCreate" then return cb({ sessionID = "ses_repo" }) end
-  submitted = { method = method, input = input }
-  cb({ answer = "Answer", files = {} })
-end
-ai.ask_repo(ai.conversation(root), "How does remote work?", function() end)
-assert(submitted.method == "askProject" and submitted.input.question == "How does remote work?")
-transport.request = original_request
+local ai = require('glance.ai')
 ai.list = function(_, cb) cb({}) end
-local original_ask = ai.ask_repo
-local prompts = {}
-ai.ask_repo = function(_, question, cb)
-  prompts[#prompts + 1] = question
-  cb(vim.json.encode({
-    answer = "Answer for " .. question,
-    files = { { path = "tests/fixtures/other.lua", line = 1 } },
-  }))
-end
-local glance = require("glance")
+local glance = require('glance')
 glance.setup()
-local origin = vim.api.nvim_get_current_win()
-vim.cmd("GlanceAsk")
-local popup = vim.api.nvim_get_current_win()
-local popup_config = vim.api.nvim_win_get_config(popup)
-assert(popup_config.relative == "win" and popup_config.border ~= nil
-  and popup_config.title[1][1]:find("Ask project", 1, true))
-vim.api.nvim_buf_set_lines(0, 0, -1, false, { "Where is remote?" })
-vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes("<CR>", true, false, true), "x", false)
-assert(vim.wait(300, function() return #prompts == 1 end))
-assert(prompts[1] == "Where is remote?")
-assert(vim.api.nvim_get_current_win() ~= origin)
-local lines = vim.api.nvim_buf_get_lines(0, 0, -1, false)
-assert(table.concat(lines, "\n"):find("Relevant files", 1, true))
-local file_line
-for index, line in ipairs(lines) do
-  if line:find("other.lua:1", 1, true) then file_line = index; break end
+assert(vim.fn.exists(':GlanceAsk') == 0)
+vim.cmd('Glance') -- unnamed, no parser or LSP
+local chat = vim.api.nvim_get_current_win()
+assert(vim.bo.filetype == 'markdown')
+local view
+for _, win in ipairs(vim.api.nvim_list_wins()) do
+  if vim.bo[vim.api.nvim_win_get_buf(win)].filetype == 'glance' then view = win end
 end
-assert(file_line)
-local view = vim.api.nvim_get_current_win()
-vim.api.nvim_win_set_cursor(view, { file_line, 0 })
-vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes("<CR>", true, false, true), "x", false)
-assert(vim.api.nvim_get_current_win() == view)
-assert(vim.api.nvim_buf_get_name(vim.api.nvim_win_get_buf(origin)) == root .. "/tests/fixtures/other.lua")
-vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes("<CR>", true, false, true), "x", false)
-assert(vim.wait(300, function()
-  return vim.api.nvim_buf_get_name(0) == root .. "/tests/fixtures/other.lua"
-end))
-assert(vim.api.nvim_win_get_cursor(0)[1] == 1)
+local function header() return vim.api.nvim_buf_get_lines(vim.api.nvim_win_get_buf(view), 0, 1, false)[1] end
+assert(header() == 'Glance')
+local loc = { path = 'tests/fixtures/other.lua', line = 1 }
+local project_turns = 0
+ai.ask_repo = function(_, question, cb)
+  project_turns = project_turns + 1
+  local views = {}
+  if project_turns == 1 then
+    views = {
+      { kind = 'walkthrough', data = { title = 'First', steps = { { label = 'Entry', location = loc } } } },
+      { kind = 'locations', data = { title = 'Second', locations = { { label = 'Entry', location = loc } } } },
+    }
+  end
+  cb('Project answer', nil, views)
+end
+local function submit(win, key, question)
+  vim.api.nvim_set_current_win(win)
+  vim.api.nvim_feedkeys(key, 'x', false)
+  assert(vim.bo.filetype == 'glance_input')
+  vim.api.nvim_buf_set_lines(0, 0, -1, false, { question })
+  vim.api.nvim_feedkeys(vim.keycode('<CR>'), 'x', false)
+  assert(vim.api.nvim_get_current_win() == chat)
+end
+submit(chat, 'i', 'Show me the code')
+assert(header() == 'Glance • Locations 2/2')
 vim.api.nvim_set_current_win(view)
-vim.cmd("GlanceAsk")
-vim.api.nvim_buf_set_lines(0, 0, -1, false, { "Follow-up?" })
-vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes("<CR>", true, false, true), "x", false)
-assert(vim.wait(300, function() return #prompts == 2 end))
-lines = vim.api.nvim_buf_get_lines(0, 0, -1, false)
-assert(table.concat(lines, "\n"):find("Answer for Where is remote?", 1, true))
-assert(table.concat(lines, "\n"):find("Answer for Follow-up?", 1, true))
-ai.ask_repo = original_ask
+vim.api.nvim_feedkeys('[', 'x', false)
+assert(header() == 'Glance • Walkthrough 1/2')
+submit(chat, 'a', 'Project follow-up')
+assert(header() == 'Glance • Walkthrough 1/2')
+local narrow
+ai.ask = function(symbol, _, _, cb) narrow = symbol; cb('Scoped answer') end
+vim.api.nvim_win_set_cursor(view, { 3, 0 })
+submit(view, 'a', 'Explain this location')
+assert(narrow.name_row == 0 and vim.api.nvim_buf_get_name(narrow.buf):find(loc.path, 1, true))
+local transcript = table.concat(vim.api.nvim_buf_get_lines(0, 0, -1, false), '\n')
+assert(transcript:find('Ask about', 1, true) and transcript:find('Ask project', 1, true))
+assert(project_turns == 2 and header() == 'Glance • Walkthrough 1/2')
 glance.close()
-print("glance repo test passed")
+print('glance scoped chat and view navigation test passed')

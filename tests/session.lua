@@ -5,35 +5,34 @@ vim.bo.filetype = "lua"
 local ai = require("glance.ai")
 local transport = require("glance.transport")
 local symbols = require("glance.symbols")
-local trace = require("glance.trace")
 local sessions = require("glance.sessions")
 local root = vim.fn.getcwd()
-local trace_line
-for line, text in ipairs(vim.fn.readfile(root .. "/lua/glance/trace.lua")) do
-  if text:find("function M.parse(", 1, true) then trace_line = line; break end
-end
-assert(trace_line)
 local index = vim.fn.tempname() .. "/sessions.json"
 sessions.path = function() return index end
 local symbol = assert(symbols.at_location(root .. "/tests/fixtures/symbols.lua", 3, 15, "utf-16"))
 local requests, records = {}, {}
+local history_messages = {
+  { role = "user", text = "Previous question" },
+  { role = "assistant", text = "Previous answer" },
+}
+local delay_history, delayed_history
 transport.request = function(directory, method, input, cb)
   assert(directory == root, "wrong location: " .. directory)
   requests[#requests + 1] = { method = method, input = input }
   if method == "sessionsCreate" then
     records[1] = { id = "ses_glance_test", title = "Glance", updated = os.time() }
     return cb({ sessionID = "ses_glance_test" })
-  elseif method == "sessionsList" then return cb({ sessions = records })
+  elseif method == "sessionsList" then return cb({ sessions = vim.deepcopy(records) })
+  elseif method == "sessionsDelete" then
+    for index = #records, 1, -1 do
+      if records[index].id == input.sessionID then table.remove(records, index) end
+    end
+    return cb({ deleted = true })
   elseif method == "sessionsAttach" then return cb({ sessionID = input.sessionID })
-  elseif method == "sessionsHistory" then return cb({ messages = {
-    { role = "user", text = "Previous question" },
-    { role = "assistant", text = "Previous answer" },
-  } })
+  elseif method == "sessionsHistory" then
+    if delay_history then delayed_history = cb; return end
+    return cb({ messages = vim.deepcopy(history_messages) })
   elseif method == "ask" or method == "summarize" then return cb({ text = "Repo-aware answer." })
-  elseif method == "trace" then return cb({
-    title = "Trace", nodes = { { id = "start", path = "lua/glance/trace.lua",
-      line = trace_line, character = 11, name = "M.parse" } }, edges = {},
-  })
   elseif method == "askProject" then return cb({ answer = "A repository answer", files = {} }) end
   error("Unexpected request: " .. method)
 end
@@ -51,17 +50,8 @@ vim.bo.modified = true
 ai.summarize(symbol, function(text) answer = text end, nil, conversation)
 assert(requests[3].method == "summarize" and requests[3].input.target.snapshot:find("outer", 1, true))
 vim.bo.modified = false
-ai.trace(symbol, "Follow run", conversation, function(text, err)
-  assert(not text and err == "Function traces exclude test files")
-end)
-assert(#requests == 3, "Test symbols must not start a trace request")
-local trace_symbol = assert(symbols.at_location(root .. "/lua/glance/trace.lua", trace_line, 11, "utf-16"))
-ai.trace(trace_symbol, "Follow run", conversation, function(text)
-  assert(trace.parse(text, root))
-end)
-assert(requests[4].method == "trace" and requests[4].input.question == "Follow run")
 ai.ask_repo(conversation, "What is this repository?", function(text)
-  assert(vim.json.decode(text).answer == "A repository answer")
+  assert(text == "A repository answer")
 end)
 
 local restored = ai.conversation(root)
@@ -69,80 +59,110 @@ ai.attach(restored, "ses_glance_test", function(ok) assert(ok) end)
 assert(restored.id == conversation.id)
 assert(requests[#requests].method == "sessionsAttach")
 
-local trace_root = vim.fn.tempname()
-vim.fn.mkdir(trace_root .. "/src", "p")
-vim.fn.mkdir(trace_root .. "/tests", "p")
-trace_root = assert(vim.uv.fs_realpath(trace_root))
-vim.fn.writefile(vim.fn.readfile(root .. "/tests/fixtures/symbols.lua"), trace_root .. "/src/symbols.lua")
-vim.fn.writefile(vim.fn.readfile(root .. "/tests/fixtures/other.lua"), trace_root .. "/src/other.lua")
-vim.fn.writefile(vim.fn.readfile(root .. "/tests/fixtures/other.lua"), trace_root .. "/tests/other.lua")
-assert(trace.is_test("tests/other.lua") and trace.is_test("src/thing.test.ts")
-  and trace.is_test("src/test_helper.py") and not trace.is_test("src/other.lua"))
-local graph = vim.json.encode({
-  title = "dispatch to implementation",
-  nodes = {
-    { id = "caller", path = "src/symbols.lua", line = 3,
-      character = 0, name = "Module.outer" },
-    { id = "dispatcher", path = "src/other.lua", line = 1,
-      character = 0, name = "Service:remote" },
-    { id = "target", path = "src/other.lua", line = 2,
-      character = 0, name = "Service.nested" },
-    { id = "test", path = "tests/other.lua", line = 1, character = 0, name = "remote" },
-  },
-  edges = {
-    { from = "caller", to = "dispatcher", kind = "calls", reason = "dispatch" },
-    { from = "dispatcher", to = "target", kind = "calls", reason = "indirect call" },
-    { from = "caller", to = "test", kind = "calls", reason = "test call" },
-  },
-})
-local tree = assert(trace.parse(graph, trace_root))
-assert(#tree.children == 1 and #tree.children[1].children == 1)
-assert(tree.children[1].children[1].children[1].name == "nested")
-assert(tree.children[1].children[1].children[1].summary:find("unverified"))
-assert(not trace.parse("not JSON", trace_root))
-assert(not trace.parse('{"nodes":[{"id":"bad","path":"../other.lua","line":1,"character":0}],"edges":[]}', trace_root))
-assert(not trace.parse(vim.json.encode({ nodes = {
-  { id = "only", path = "tests/other.lua", line = 1, character = 0, name = "remote" },
-}, edges = {} }), trace_root))
-local calls = require("glance.calls")
-local prepare, expand = calls.prepare, calls.expand
-calls.prepare = function(_, cb) cb({}) end
-calls.expand = function(_, _, cb)
-  cb({ { path = trace_root .. "/src/other.lua", line = 1 } })
-end
-trace.verify(tree, function() end)
-assert(tree.children[1].children[1].verified)
-assert(not tree.children[1].children[1].children[1].verified)
-calls.prepare, calls.expand = prepare, expand
-vim.fn.delete(trace_root, "rf")
-
 -- The old Neovim index is read for migration but never deleted.
 assert(sessions.remember(root, "ses_older", "Old Glance"))
 local glance = require("glance")
 glance.setup()
-local original_select = vim.ui.select
-local choices
-vim.ui.select = function(options, _, cb)
-  choices = options
-  for _, option in ipairs(options) do
-    if option.record and option.record.id == conversation.id then
-      return cb(option) -- existing server-backed session
-    end
-  end
-  error("Server-backed session is missing from the picker")
-end
-vim.cmd("edit lua/glance/trace.lua")
-vim.api.nvim_win_set_cursor(0, { trace_line, 11 })
+vim.cmd("edit lua/glance/repo.lua")
+vim.bo.filetype = "lua"
+vim.api.nvim_win_set_cursor(0, { 3, 12 })
 glance.open()
-assert(choices and #choices == 4) -- new, import, server session, legacy session
-assert(vim.api.nvim_buf_get_lines(0, 0, 1, false)[1]:find("AI:" .. conversation.id:sub(-8), 1, true))
-vim.api.nvim_feedkeys("]", "x", false)
-assert(vim.api.nvim_buf_get_lines(0, 0, 1, false)[1]:find("History", 1, true))
-assert(table.concat(vim.api.nvim_buf_get_lines(0, 0, -1, false), "\n"):find("Previous answer", 1, true))
+local picker = vim.api.nvim_get_current_win()
+local picker_buf = vim.api.nvim_win_get_buf(picker)
+local items = vim.api.nvim_buf_get_lines(picker_buf, 0, -1, false)
+assert(#items == 4 and items[1]:find("d delete", 1, true))
+local selected_row
+for index, item in ipairs(items) do
+  if item:find(conversation.id:sub(-8), 1, true) then selected_row = index; break end
+end
+assert(selected_row)
+vim.api.nvim_win_set_cursor(picker, { selected_row, 0 })
+vim.api.nvim_feedkeys("a", "x", false)
+assert(vim.api.nvim_buf_get_lines(0, 0, 1, false)[1]:find("Glance • Tree 1/1"))
+local history
+local chat_win
+for _, win in ipairs(vim.api.nvim_tabpage_list_wins(0)) do
+  local buf = vim.api.nvim_win_get_buf(win)
+  if vim.bo[buf].filetype == "markdown" and vim.bo[buf].buftype == "nofile" then
+    chat_win = win
+    local chat_lines = vim.api.nvim_buf_get_lines(buf, 0, -1, false)
+    assert(chat_lines[1] == "Glance")
+    history = table.concat(chat_lines, "\n")
+  end
+end
+assert(history and history:find("> Previous question", 1, true)
+  and history:find("Previous answer", 1, true), "restored question and answer card")
 assert(vim.fn.filereadable(index) == 1)
-vim.ui.select = function(options, _, cb) cb(options[1]) end
+local tree_win = vim.api.nvim_get_current_win()
+records[1].title = "Repository walkthrough"
+vim.api.nvim_set_current_win(chat_win)
+vim.api.nvim_feedkeys("i", "x", false)
+vim.api.nvim_buf_set_lines(0, 0, -1, false, { "More context?" })
+vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes("<CR>", true, false, true), "x", false)
+assert(vim.api.nvim_get_current_win() == chat_win)
+local chat_lines = vim.api.nvim_buf_get_lines(vim.api.nvim_win_get_buf(chat_win), 0, -1, false)
+assert(chat_lines[1] == "Repository walkthrough")
+assert(table.concat(chat_lines, "\n"):find("Previous answer", 1, true))
+assert(table.concat(chat_lines, "\n"):find("A repository answer", 1, true))
+vim.api.nvim_set_current_win(tree_win)
+-- Attaching the active session must refresh history rather than returning early.
+history_messages[#history_messages + 1] = { role = "user",
+  text = "Question: Later question\nSecond line\nAnswer with repository file/line evidence.\nReturn ONLY JSON" }
+history_messages[#history_messages + 1] = { role = "assistant", text = "Later answer" }
+delay_history = true
 vim.api.nvim_feedkeys("S", "x", false)
-assert(vim.api.nvim_buf_get_lines(0, 0, 1, false)[1]:find("AI:new", 1, true))
-vim.ui.select = original_select
+vim.api.nvim_feedkeys("a", "x", false) -- popup opens on the current session
+local pending_lines = vim.api.nvim_buf_get_lines(vim.api.nvim_win_get_buf(chat_win), 0, -1, false)
+assert(table.concat(pending_lines, "\n"):find("Restoring session history", 1, true))
+assert(delayed_history)
+delay_history = false
+delayed_history({ messages = vim.deepcopy(history_messages) })
+chat_lines = vim.api.nvim_buf_get_lines(vim.api.nvim_win_get_buf(chat_win), 0, -1, false)
+assert(table.concat(chat_lines, "\n"):find("Later answer", 1, true))
+assert(table.concat(chat_lines, "\n"):find("You\n> Later question\n> Second line\n\nAssistant\n\nLater answer", 1, true))
+assert(not table.concat(chat_lines, "\n"):find("Restoring session history", 1, true))
+delay_history = true
+vim.api.nvim_feedkeys("S", "x", false)
+vim.api.nvim_feedkeys("a", "x", false)
+delayed_history(nil, "Context unavailable")
+chat_lines = vim.api.nvim_buf_get_lines(vim.api.nvim_win_get_buf(chat_win), 0, -1, false)
+assert(table.concat(chat_lines, "\n"):find("History unavailable: Context unavailable", 1, true))
+assert(table.concat(chat_lines, "\n"):find("Later answer", 1, true))
+delay_history = false
+vim.api.nvim_feedkeys("S", "x", false)
+assert(vim.api.nvim_get_current_win() ~= tree_win)
+local active_picker_buf = vim.api.nvim_get_current_buf()
+local highlighted = vim.api.nvim_buf_get_extmarks(active_picker_buf,
+  vim.api.nvim_get_namespaces().glance_session_picker, 0, -1, { details = true })
+assert(#highlighted == 1 and highlighted[1][4].line_hl_group == "GlanceSelected")
+vim.api.nvim_feedkeys("n", "x", false)
+for _, win in ipairs(vim.api.nvim_tabpage_list_wins(0)) do
+  local buf = vim.api.nvim_win_get_buf(win)
+  if vim.bo[buf].filetype == "markdown" then
+    assert(vim.api.nvim_buf_get_lines(buf, 0, 1, false)[1] == "New session")
+    assert(not table.concat(vim.api.nvim_buf_get_lines(buf, 0, -1, false), "\n")
+      :find("Previous answer", 1, true))
+  end
+end
+local original_input = vim.ui.input
+vim.api.nvim_feedkeys("S", "x", false)
+picker = vim.api.nvim_get_current_win()
+picker_buf = vim.api.nvim_win_get_buf(picker)
+for index, item in ipairs(vim.api.nvim_buf_get_lines(picker_buf, 0, -1, false)) do
+  if item:find(conversation.id:sub(-8), 1, true) then
+    vim.api.nvim_win_set_cursor(picker, { index, 0 })
+  end
+end
+vim.ui.input = function(_, cb) cb("no") end
+vim.api.nvim_feedkeys("d", "x", false)
+assert(#records == 1, "deletion must require explicit confirmation")
+vim.ui.input = function(_, cb) cb("DELETE") end
+vim.api.nvim_feedkeys("d", "x", false)
+assert(requests[#requests].method == "sessionsDelete")
+assert(#records == 0)
+assert(#sessions.list(root) == 1) -- unrelated legacy session is preserved
+assert(#vim.api.nvim_buf_get_lines(picker_buf, 0, -1, false) == 3)
+vim.ui.input = original_input
+vim.api.nvim_feedkeys("q", "x", false)
 glance.close()
 print("glance session test passed")

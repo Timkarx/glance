@@ -14,10 +14,23 @@ function M.list(directory, cb)
   end)
 end
 
+function M.forget(directory, id, cb)
+  transport.request(directory, "sessionsForget", { sessionID = id }, function(output, err)
+    cb(output ~= nil, err)
+  end)
+end
+
+function M.delete(directory, id, cb)
+  transport.request(directory, "sessionsDelete", { sessionID = id }, function(output, err)
+    cb(output ~= nil, err)
+  end)
+end
+
 function M.attach(conversation, id, cb)
   transport.request(conversation.directory, "sessionsAttach", { sessionID = id }, function(output, err)
     if not output then return cb(false, err) end
     conversation.id = output.sessionID
+    conversation.title = output.title or conversation.title
     cb(true)
   end)
 end
@@ -31,7 +44,9 @@ function M.history(conversation, cb)
 end
 
 local function target(symbol, directory)
-  if not symbol or not symbol.buf then return nil, "No symbol is selected" end
+  if not symbol or not symbol.buf or not vim.api.nvim_buf_is_valid(symbol.buf) then
+    return nil, "The selected source is no longer available"
+  end
   local path = vim.api.nvim_buf_get_name(symbol.buf)
   if path == "" then return nil, "Save the selected buffer before asking Glance" end
   local root = vim.uv.fs_realpath(directory) or directory
@@ -53,7 +68,7 @@ local function target(symbol, directory)
   return data
 end
 
-local function request(conversation, method, fields, cb)
+local function request(conversation, method, fields, cb, progress)
   if conversation.busy then return cb(nil, "A Glance AI request is already running") end
   conversation.busy = true
   local function finish(output, err)
@@ -62,49 +77,39 @@ local function request(conversation, method, fields, cb)
   end
   local function send()
     fields.sessionID = conversation.id
-    transport.request(conversation.directory, method, fields, finish)
+    transport.request(conversation.directory, method, fields, finish, progress)
   end
   if conversation.id then return send() end
   transport.request(conversation.directory, "sessionsCreate", { model = conversation.model },
     function(output, err)
       if not output then return finish(nil, err) end
       conversation.id = output.sessionID
+      conversation.title = output.title or conversation.title
       if conversation.on_created then conversation.on_created(conversation.id) end
       send()
     end)
 end
 
-function M.summarize(symbol, cb, _, conversation)
+function M.summarize(symbol, cb, _, conversation, progress)
   local selected, err = target(symbol, conversation.directory)
   if not selected then return cb(nil, err) end
   request(conversation, "summarize", { target = selected }, function(output, problem)
-    cb(output and output.text, problem)
-  end)
+    cb(output and output.text, problem, output and output.views)
+  end, progress)
 end
 
-function M.ask(symbol, question, _, cb, _, conversation)
+function M.ask(symbol, question, _, cb, _, conversation, progress)
   local selected, err = target(symbol, conversation.directory)
   if not selected then return cb(nil, err) end
   request(conversation, "ask", { target = selected, question = question }, function(output, problem)
-    cb(output and output.text, problem)
-  end)
+    cb(output and output.text, problem, output and output.views)
+  end, progress)
 end
 
-function M.trace(symbol, question, conversation, cb)
-  local selected, err = target(symbol, conversation.directory)
-  if not selected then return cb(nil, err) end
-  if require("glance.trace").is_test(selected.path) then
-    return cb(nil, "Function traces exclude test files")
-  end
-  request(conversation, "trace", { target = selected, question = question }, function(output, problem)
-    cb(output and vim.json.encode(output), problem)
-  end)
-end
-
-function M.ask_repo(conversation, question, cb)
+function M.ask_repo(conversation, question, cb, progress)
   request(conversation, "askProject", { question = question }, function(output, problem)
-    cb(output and vim.json.encode(output), problem)
-  end)
+    cb(output and output.answer, problem, output and output.views)
+  end, progress)
 end
 
 return M

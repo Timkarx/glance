@@ -49,10 +49,10 @@ export const Glance = Rpc.define({
     },
     sessionsAttach: { input: session, output },
     sessionsForget: { input: session, output },
+    sessionsDelete: { input: session, output },
     sessionsHistory: { input: session, output },
     ask: { input: withQuestion, output },
     summarize: { input: withTarget, output },
-    trace: { input: withQuestion, output },
     askProject: { input: question, output },
   },
 })

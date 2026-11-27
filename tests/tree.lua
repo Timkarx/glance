@@ -70,10 +70,30 @@ end))
 local rendered = table.concat(vim.api.nvim_buf_get_lines(0, 0, -1, false), "\n")
 assert(rendered:find("\nfunction  invoke", 1, true))
 assert(rendered:find("\n  function  nested", 1, true))
+assert(rendered:find("\n  calls (1)", 1, true))
+assert(rendered:find("\n    call  callee", 1, true))
 assert(rendered:find("call  callee", 1, true)) -- no LSP kind in this fixture
 assert(rendered:find("call  callee  callee()", 1, true))
 assert(not rendered:find(path, 1, true) and not rendered:find(" ← ", 1, true))
-assert(not rendered:find("◆", 1, true) and not rendered:find("•", 1, true))
+local tree_lines = vim.api.nvim_buf_get_lines(0, 1, -1, false)
+local tree_text = table.concat(tree_lines, "\n")
+assert(not tree_text:find("◆", 1, true) and not tree_text:find("•", 1, true))
+vim.api.nvim_win_set_width(0, 24)
+vim.api.nvim_exec_autocmds("WinResized", {})
+local narrow = vim.api.nvim_buf_get_lines(0, 0, -1, false)
+local call_row
+for index, line in ipairs(narrow) do
+  if line:find("callee", 1, true) and line:find("call", 1, true) then
+    call_row = index
+    assert(line:match("^    call"), "wrapped call must retain its depth")
+    break
+  end
+end
+assert(call_row and narrow[call_row + 1]:match("^    callee%(%)"),
+  "wrapped call continuation must retain its depth")
+for _, line in ipairs(narrow) do
+  assert(vim.fn.strdisplaywidth(line) <= 24, line)
+end
 assert(not vim.tbl_contains(expanded, "callee:incoming"))
 assert(not vim.tbl_contains(expanded, "caller:outgoing"))
 require("glance").close()

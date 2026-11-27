@@ -1,20 +1,26 @@
 local symbols = require("glance.symbols")
 local calls = require("glance.calls")
 local ai = require("glance.ai")
-local trace = require("glance.trace")
-local markdown = require("glance.markdown")
+local chat = require("glance.chat")
 local repo = require("glance.repo")
 local sessions = require("glance.sessions")
 
 local M = {}
+local view_names = {
+  call_tree = "Tree",
+  locations = "Locations",
+  walkthrough = "Walkthrough",
+  diagram = "Diagram",
+  type_layout = "Type Layout",
+}
 local state
 local opening = 0
 local ns = vim.api.nvim_create_namespace("glance")
 local jump_ns = vim.api.nvim_create_namespace("glance_jump")
 local selection_ns = vim.api.nvim_create_namespace("glance_selection")
 local highlighted
-local prompt_win
 local config = { width = 52, max_depth = 3, max_results = 30 }
+local frames = { "◐", "◓", "◑", "◒" }
 
 local function notify(message)
   vim.notify("Glance: " .. message, vim.log.levels.WARN)
@@ -48,21 +54,65 @@ local function wrap(text, width)
   return #result > 0 and result or { "" }
 end
 
+local function fit(text, width)
+  local result = ""
+  for index = 0, vim.fn.strchars(text) - 1 do
+    local char = vim.fn.strcharpart(text, index, 1)
+    if vim.fn.strdisplaywidth(result .. char) > width then
+      return vim.fn.strcharpart(result, 0, math.max(0, vim.fn.strchars(result) - 1)) .. "…"
+    end
+    result = result .. char
+  end
+  return result
+end
+
 local function render()
   if not valid() then return end
-  local previous = state.entries and state.entries[vim.api.nvim_win_get_cursor(state.win)[1]]
+  local cursor = vim.api.nvim_win_get_cursor(state.win)
+  local previous = state.entries and state.entries[cursor[1]]
   local lines, entries = {}, {}
+  local last = state.turns[#state.turns]
+  local pending = last and last.pending
+  if pending and not state.spinner then
+    local current = state
+    state.spinner = vim.uv.new_timer()
+    state.spinner:start(120, 120, vim.schedule_wrap(function()
+      if state ~= current or not valid() then return end
+      current.frame = (current.frame % #frames) + 1
+      render()
+    end))
+  elseif not pending and state.spinner then
+    state.spinner:stop()
+    state.spinner:close()
+    state.spinner = nil
+  end
   local function add(text, node, primary, relation, role, detail, label_start)
     lines[#lines + 1] = text
     entries[#lines] = { node = node, primary = primary, relation = relation, role = role,
       detail = detail, label_start = label_start }
   end
-  add("Glance " .. state.active .. "/" .. #state.trees .. " " .. state.trees[state.active].name
-    .. "  AI:" .. (state.conversation.id and state.conversation.id:sub(-8) or "new")
-    .. "  [/] trees  S sessions  <CR> preview / again jump  d def  a ask  t trace  s summary  v preview  q quit", nil)
+  local info = vim.fn.getwininfo(state.win)[1]
+  local width = math.max(1, vim.api.nvim_win_get_width(state.win) - (info and info.textoff or 0) - 1)
+  local heading = "Glance"
+  local view = state.trees[state.active]
+  if view then
+    local label = view.name .. " " .. state.active .. "/" .. #state.trees
+    heading = "Glance • " .. label
+    if vim.fn.strdisplaywidth(heading) > width then heading = label end
+  end
+  add(fit(heading, width), nil)
   local function visit(node, depth, inherited_relation)
     local relation = node.relation or inherited_relation
     local label = node.name
+    local indent = string.rep(" ", math.min(depth * 2, math.max(0, width - 8)))
+    if node.kind == "file" and node.excerpt then
+      local location = indent .. "↳ " .. node.line
+      local remaining = width - vim.fn.strdisplaywidth(location)
+      local excerpt = remaining > 4 and fit("  " .. node.excerpt, remaining) or ""
+      add(location .. excerpt, node, true, relation, "file-link",
+        { location_end = #location }, #indent)
+      return
+    end
     if node.kind == "call" or node.kind == "reference" then
       if node.context ~= "" then label = label .. "  " .. node.context end
       if node.external then label = label .. "  (dependency; not expanded)" end
@@ -70,91 +120,75 @@ local function render()
     local kind
     if node.kind == "reference" then kind = "use"
     elseif node.kind == "file" then kind = "file"
-    elseif node.kind == "proposal" then
-      kind = (node.verified and "verified " or "proposed ") .. (node.type_label or "function")
     elseif node.kind == "call" then kind = node.type_label or "call"
     elseif node.kind ~= "section" then kind = node.type_label or "symbol" end
-    local prefix = string.rep("  ", depth) .. (kind and kind .. "  " or "")
-    add(prefix .. label, node, true, relation, nil, nil, #prefix)
-    local function markdown_message(text, marker, role)
-      local message_prefix = string.rep("  ", depth + 1) .. marker
-      for _, segment in ipairs(markdown.render(text, message_prefix, vim.api.nvim_win_get_width(state.win))) do
-        add(segment.text, node, false, relation, role, {
-          kind = segment.kind, marks = segment.marks, start = segment.start, source = text,
-        })
+    local prefix = indent .. (kind and kind .. "  " or "")
+    local full_label = prefix .. label
+    local wrapped
+    if vim.fn.strdisplaywidth(full_label) <= width then
+      wrapped = { full_label }
+    else
+      wrapped = {}
+      for _, part in ipairs(wrap((kind and kind .. "  " or "") .. label, width - #indent)) do
+        wrapped[#wrapped + 1] = indent .. part
       end
     end
-    if node.summary then
-      markdown_message(node.summary, "│ ", "summary")
-    end
-    if node.trace_error then
-      local error_prefix = string.rep("  ", depth + 1) .. "│ "
-      for _, line in ipairs(wrap((node.trace_pending and "Trace: " or "Trace unavailable: ")
-          .. node.trace_error,
-          math.max(1, vim.api.nvim_win_get_width(state.win) - vim.fn.strdisplaywidth(error_prefix)))) do
-        add(error_prefix .. line, node, false, relation, "error")
-      end
-    end
-    local function message(text, marker, role)
-      local message_prefix = string.rep("  ", depth + 1) .. marker
-      local width = math.max(1, vim.api.nvim_win_get_width(state.win) - vim.fn.strdisplaywidth(message_prefix))
-      for _, line in ipairs(vim.split(text, "\n", { plain = true })) do
-        for _, segment in ipairs(wrap(line, width)) do
-          add(message_prefix .. segment, node, false, relation, role)
-        end
-      end
-    end
-    for _, turn in ipairs(node.questions or {}) do
-      message(turn.question, "? ", "question")
-      markdown_message(turn.answer, "│ ", "answer")
-    end
-    if node.ask_question then
-      message(node.ask_question, "? ", "question")
-      markdown_message(node.ask_pending and "Answering…" or ("Answer unavailable: " .. node.ask_error),
-        "│ ", node.ask_pending and "answer" or "error")
+    for index, line in ipairs(wrapped) do
+      add(line, node, index == 1, relation, node.file_group and "file-path" or nil,
+        nil, #prefix)
     end
     for _, child in ipairs(node.children or {}) do visit(child, depth + 1, relation) end
   end
-  visit(state.root, 0)
-  vim.bo[state.buf].modifiable = true
-  vim.api.nvim_buf_set_lines(state.buf, 0, -1, false, lines)
-  vim.bo[state.buf].modifiable = false
+  if state.root then visit(state.root, 0) end
+  if not vim.deep_equal(state.lines, lines) then
+    local old = state.lines or {}
+    local first = 1
+    while first <= #old and first <= #lines and old[first] == lines[first] do first = first + 1 end
+    local old_end, new_end = #old, #lines
+    while old_end >= first and new_end >= first and old[old_end] == lines[new_end] do
+      old_end, new_end = old_end - 1, new_end - 1
+    end
+    local view = vim.api.nvim_win_call(state.win, vim.fn.winsaveview)
+    vim.bo[state.buf].modifiable = true
+    vim.api.nvim_buf_set_lines(state.buf, first - 1, old_end, false,
+      vim.list_slice(lines, first, new_end))
+    vim.bo[state.buf].modifiable = false
+    vim.api.nvim_win_call(state.win, function() pcall(vim.fn.winrestview, view) end)
+    state.lines = lines
+  end
   vim.api.nvim_buf_clear_namespace(state.buf, ns, 0, -1)
   vim.api.nvim_buf_add_highlight(state.buf, ns, "Title", 0, 0, -1)
   for line, entry in ipairs(entries) do
     local node = entry.node
     if node and entry.role then
-      local group = entry.role == "question" and "GlanceQuestion"
-        or entry.role == "error" and "GlanceError" or "GlanceAnswer"
-      vim.api.nvim_buf_add_highlight(state.buf, ns, group, line - 1, 0, -1)
-      local detail = entry.detail
-      if detail then
-        local special = detail.kind == "heading" and "GlanceMarkdownHeading"
-          or detail.kind == "code" and "GlanceMarkdownCode"
-          or detail.kind == "fence" and "GlanceMarkdownFence"
-          or detail.kind == "list" and "GlanceMarkdownList"
-          or detail.kind == "quote" and "GlanceMarkdownQuote"
-        if special then vim.api.nvim_buf_add_highlight(state.buf, ns, special, line - 1, 0, -1) end
-        for _, mark in ipairs(detail.marks or {}) do
-          vim.api.nvim_buf_add_highlight(state.buf, ns, mark.group, line - 1,
-            detail.start + mark.start, detail.start + mark.finish)
-        end
+      if entry.role == "file-link" then
+        vim.api.nvim_buf_add_highlight(state.buf, ns, "GlanceFileLine",
+          line - 1, 0, entry.detail.location_end)
+        vim.api.nvim_buf_add_highlight(state.buf, ns, "GlanceLocation",
+          line - 1, entry.detail.location_end, -1)
+      else
+        local group = entry.role == "file-path" and "GlanceFilePath"
+          or entry.role == "error" and "GlanceError" or "GlanceProgress"
+        vim.api.nvim_buf_add_highlight(state.buf, ns, group, line - 1, 0, -1)
       end
     elseif node and entry.primary then
       local start = (lines[line]:find(node.name, (entry.label_start or 0) + 1, true) or 1) - 1
-      local group = node.kind == "proposal" and (node.verified and "GlanceVerified" or "GlanceProposal")
-        or node.kind == "section" and not node.relation and "GlanceSection"
+      local group = node.kind == "section" and not node.relation and "GlanceSection"
         or entry.relation == "outgoing" and "GlanceOutgoing"
         or entry.relation == "incoming" and "GlanceIncoming"
         or (node.kind == "call" or node.kind == "reference") and "GlanceCall" or "GlanceDefinition"
-      vim.api.nvim_buf_add_highlight(state.buf, ns, group, line - 1, start, start + #node.name)
+      if lines[line]:find(node.name, (entry.label_start or 0) + 1, true) then
+        vim.api.nvim_buf_add_highlight(state.buf, ns, group, line - 1, start, start + #node.name)
+      end
       if node.kind == "call" or node.kind == "reference" then
         vim.api.nvim_buf_add_highlight(state.buf, ns, "GlanceLocation", line - 1, start + #node.name, -1)
       end
     end
   end
   state.entries = entries
-  if previous and previous.node then
+  local at_cursor = entries[cursor[1]]
+  if previous and previous.node and (not at_cursor or at_cursor.node ~= previous.node
+      or at_cursor.primary ~= previous.primary or at_cursor.role ~= previous.role) then
     for line, entry in ipairs(entries) do
       if entry.node == previous.node and entry.primary == previous.primary
           and entry.role == previous.role then
@@ -162,6 +196,8 @@ local function render()
         break
       end
     end
+  else
+    pcall(vim.api.nvim_win_set_cursor, state.win, { math.min(cursor[1], #lines), cursor[2] })
   end
   vim.api.nvim_buf_clear_namespace(state.buf, selection_ns, 0, -1)
   if state.preview then
@@ -174,6 +210,9 @@ local function render()
       state.preview = nil
     end
   end
+  chat.render(state.chat, state.turns, state.show_reasoning, frames[state.frame],
+    state.conversation.title or (state.conversation.id and "Session " .. state.conversation.id:sub(-8))
+      or "New session")
 end
 
 local function clear_preview()
@@ -186,38 +225,6 @@ local function selected()
   if not valid() then return end
   local entry = state.entries[vim.api.nvim_win_get_cursor(state.win)[1]]
   return entry and entry.node
-end
-
-local function preview()
-  if not valid() then return end
-  local entry = state.entries[vim.api.nvim_win_get_cursor(state.win)[1]]
-  if not entry or not entry.detail or (entry.role ~= "answer" and entry.role ~= "summary") then
-    return notify("Select a summary or answer line to preview")
-  end
-  local source = entry.detail.source
-  local buf = vim.api.nvim_create_buf(false, true)
-  vim.bo[buf].buftype = "nofile"
-  vim.bo[buf].bufhidden = "wipe"
-  vim.bo[buf].swapfile = false
-  vim.bo[buf].filetype = "markdown"
-  vim.api.nvim_buf_set_lines(buf, 0, -1, false, vim.split(source, "\n", { plain = true }))
-  vim.bo[buf].modifiable = false
-  local width = math.max(20, math.min(vim.o.columns - 4, math.floor(vim.o.columns * 0.8)))
-  local height = math.max(4, math.min(vim.o.lines - 4, math.floor(vim.o.lines * 0.8)))
-  local win = vim.api.nvim_open_win(buf, true, {
-    relative = "editor", row = math.floor((vim.o.lines - height) / 2),
-    col = math.floor((vim.o.columns - width) / 2),
-    width = width, height = height, style = "minimal",
-    border = "rounded", title = "Glance · Markdown", title_pos = "center",
-  })
-  vim.wo[win].wrap = true
-  vim.wo[win].linebreak = true
-  vim.wo[win].breakindent = true
-  local function close()
-    if vim.api.nvim_win_is_valid(win) then vim.api.nvim_win_close(win, true) end
-  end
-  vim.keymap.set("n", "q", close, { buffer = buf })
-  vim.keymap.set("n", "<Esc>", close, { buffer = buf })
 end
 
 local function navigate(node, use, focus)
@@ -265,9 +272,10 @@ local function navigate(node, use, focus)
 end
 
 local function project_directory(path)
-  local directory = path ~= "" and (vim.fs.root(path, { ".git" })
-    or vim.fs.root(path, { "pyproject.toml", "package.json", "go.mod",
-      "Cargo.toml", "opencode.json", "opencode.jsonc" })) or nil
+  local start = path ~= "" and path or vim.fn.getcwd()
+  local directory = vim.fs.root(start, { ".git" })
+    or vim.fs.root(start, { "pyproject.toml", "package.json", "go.mod",
+      "Cargo.toml", "opencode.json", "opencode.jsonc" })
   if directory then return directory end
   local cwd = vim.uv.fs_realpath(vim.fn.getcwd())
   local real = path ~= "" and vim.uv.fs_realpath(path) or nil
@@ -301,7 +309,7 @@ local function populate(node, depth, ancestors, direction_only)
   local symbol = symbol_for(node)
   if symbol then
     node.children = vim.tbl_filter(function(child)
-      return not trace.is_test(vim.api.nvim_buf_get_name(child.buf))
+      return not repo.is_test(vim.api.nvim_buf_get_name(child.buf))
     end, symbols.children(symbol))
     while #node.children > config.max_results do table.remove(node.children) end
     if depth + 1 < config.max_depth then
@@ -321,8 +329,8 @@ local function populate(node, depth, ancestors, direction_only)
       for _, child in ipairs(children) do
         local key = table.concat({ child.path or "", child.line or "",
           child.site_path or "", child.site_line or "", child.site_col or "" }, ":")
-        if not seen[key] and not trace.is_test(child.path)
-            and not trace.is_test(child.site_path) then
+        if not seen[key] and not repo.is_test(child.path)
+            and not repo.is_test(child.site_path) then
           seen[key] = true
           if child.kind == "call" then
             local root = current.conversation.directory
@@ -353,7 +361,7 @@ local function populate(node, depth, ancestors, direction_only)
       if state ~= current or not valid() then return end
       if not err and found and #found > 0 then
         local visible = vim.tbl_filter(function(child)
-          return not trace.is_test(child.path) and not trace.is_test(child.site_path)
+          return not repo.is_test(child.path) and not repo.is_test(child.site_path)
         end, found)
         if #visible == 0 then return end
         local group = section(node, "references (" .. math.min(#visible, config.max_results) .. ")")
@@ -386,113 +394,184 @@ end
 
 function M.close()
   opening = opening + 1
+  if state and state.spinner then
+    state.spinner:stop()
+    state.spinner:close()
+    state.spinner = nil
+  end
+  if state and state.session_picker then state.session_picker.close() end
+  if state then chat.close(state.chat) end
   if valid() then vim.api.nvim_win_close(state.win, true) end
   state = nil
 end
 
-local function clear_ai(node)
-  node.summary, node.summary_ok, node.summary_pending = nil, nil, nil
-  node.questions, node.ask_question, node.ask_error, node.ask_pending = nil, nil, nil, nil
-  node.trace_error, node.trace_pending = nil, nil
-  for _, child in ipairs(node.children or {}) do clear_ai(child) end
+local function progress_for(current, turn)
+  return function(progress)
+    if state ~= current or not valid() or not turn.pending then return end
+    turn.status, turn.reasoning, turn.steps = progress.status, progress.reasoning, progress.steps
+    if progress.text and progress.text ~= "" then turn.answer = progress.text end
+    render()
+  end
+end
+
+local function refresh_title(current)
+  local id = current.conversation.id
+  if not id then return end
+  ai.list(current.conversation.directory, function(records)
+    if state ~= current or not valid() or current.conversation.id ~= id or not records then return end
+    for _, record in ipairs(records) do
+      if record.id == id and record.title and record.title ~= "" then
+        current.conversation.title = record.title
+        render()
+        break
+      end
+    end
+  end)
+end
+
+local function add_views(current, views)
+  local conversation = current.conversation
+  local function refresh()
+    if state ~= current or not valid() or current.conversation ~= conversation then return false end
+    render()
+    return true
+  end
+  for _, view in ipairs(views or {}) do
+    local root = require("glance.views").build(view, conversation.directory, config, refresh)
+    table.insert(current.trees, { name = view_names[view.kind], root = root, tool_view = true })
+    current.active, current.root = #current.trees, root
+  end
 end
 
 local function choose_session(current, auto)
+  if current.session_picker and vim.api.nvim_win_is_valid(current.session_picker.win) then
+    vim.api.nvim_set_current_win(current.session_picker.win)
+    return
+  end
   if current.session_selecting then return end
   if current.conversation.busy then return notify("A Glance AI request is already running") end
   current.session_selecting = true
   ai.list(current.conversation.directory, function(records, err)
-  if state ~= current or not valid() then return end
-  if not records then
-    current.session_selecting = false
-    if not auto then notify(err) end
-    return
-  end
-  local legacy = sessions.list(current.conversation.directory)
-  local known = {}
-  for _, record in ipairs(records) do known[record.id] = true end
-  for _, record in ipairs(legacy or {}) do
-    if not known[record.id] then records[#records + 1] = record end
-  end
-  if auto and #records == 0 then current.session_selecting = false; return end
-  local function timestamp(record)
-    local value = record.updated or 0
-    return value > 100000000000 and value / 1000 or value
-  end
-  table.sort(records, function(a, b) return timestamp(a) > timestamp(b) end)
-  local options = {
-    { label = "New Glance session", new = true },
-    { label = "Attach existing OpenCode session ID…", import = true },
-  }
-  for _, record in ipairs(records) do
-    options[#options + 1] = {
-      label = os.date("%Y-%m-%d", math.floor(timestamp(record))) .. "  "
-        .. (record.title or "Glance") .. "  (" .. record.id:sub(-8) .. ")",
-      record = record,
-    }
-  end
-  vim.ui.select(options, {
-    prompt = "Glance sessions · " .. current.conversation.directory,
-    format_item = function(item) return item.label end,
-  }, function(choice)
-    if state ~= current or not valid() then return end
-    current.session_selecting = false
-    if not choice then return end
     local function activate(conversation)
       if state ~= current or not valid() then return end
       if current.conversation.id == conversation.id and current.conversation.id then return end
-      for _, tree in ipairs(current.trees) do clear_ai(tree.root) end
       for index = #current.trees, 1, -1 do
-        if current.trees[index].name:match("^AI trace:") or current.trees[index].name == "History" then
-          table.remove(current.trees, index)
-        end
+        if current.trees[index].tool_view then table.remove(current.trees, index) end
       end
-      current.active = 1
-      current.root = current.trees[1].root
+      current.active = #current.trees
+      current.root = current.trees[current.active] and current.trees[current.active].root
       current.conversation = conversation
+      chat.reset_input(current.chat)
+      current.turns = {}
+      current.chat.status = nil
       render()
     end
-    local conversation = ai.conversation(current.conversation.directory, config.model)
-    if choice.new then return activate(conversation) end
-    local function attach(id)
+    local function restore(conversation)
+      current.chat.status = "Restoring session history…"
+      render()
+      ai.history(conversation, function(messages, history_err)
+        if state ~= current or not valid() or current.conversation ~= conversation then return end
+        current.session_selecting = false
+        if not messages then
+          current.chat.status = "History unavailable: " .. (history_err or "OpenCode request failed")
+          render()
+          return notify(history_err or "Could not restore session history")
+        end
+        for i = #current.trees, 1, -1 do
+          if current.trees[i].tool_view then table.remove(current.trees, i) end
+        end
+        current.active = #current.trees
+        current.root = current.trees[current.active] and current.trees[current.active].root
+        local restored, turn = {}, nil
+        for _, message in ipairs(messages) do
+          add_views(current, message.views)
+          if message.role == "user" then
+            local text = message.text or ""
+            local question = message.question
+              or text:match("^Question: (.*)\nAnswer with repository file/line evidence%.")
+              or text:match("^Question: (.*)\nExplain definitions, calls and evidence")
+              or text:match("^(Propose a call trace for: .-)\nSelected ")
+              or text:match("^(Summarize .-)%s+Give its purpose and behavior")
+              or text:match("^Question: (.*)") or text
+            turn = { question = question, scope = message.scope }
+            restored[#restored + 1] = turn
+          elseif message.role == "assistant" and message.text and message.text ~= "" then
+            if not turn then
+              turn = {}
+              restored[#restored + 1] = turn
+            end
+            turn.answer = turn.answer and (turn.answer .. "\n\n" .. message.text) or message.text
+          end
+        end
+        if #restored > 0 or #current.turns == 0 then current.turns = restored end
+        current.chat.status = #current.turns == 0 and "No saved messages in this session." or nil
+        render()
+      end)
+    end
+    local function attach(id, title)
+      if state ~= current or not valid() then return end
+      current.session_selecting = true
+      if current.conversation.id == id then
+        return restore(current.conversation)
+      end
+      local conversation = ai.conversation(current.conversation.directory, config.model)
       ai.attach(conversation, id, function(ok, attach_err)
         if state ~= current or not valid() then return end
-        current.session_selecting = false
-        if not ok then return notify(attach_err) end
+        if not ok then
+          current.session_selecting = false
+          return notify(attach_err or "Could not attach session")
+        end
+        conversation.title = title or conversation.title
         activate(conversation)
-        ai.history(conversation, function(messages, history_err)
-          if state ~= current or not valid() or current.conversation ~= conversation then return end
-          if not messages then return notify(history_err) end
-          local history = { kind = "section", name = "Past AI conversation", children = {} }
-          for index = 1, #messages do
-            local message = messages[index]
-            if message.role == "assistant" and message.text and message.text ~= "" then
-              local previous = messages[index - 1]
-              history.children[#history.children + 1] = {
-                kind = "section", name = "? " .. (previous and previous.role == "user"
-                  and previous.text:gsub("%s+", " "):sub(1, 80) or "Response"),
-                summary = message.text, children = {},
-              }
-            end
+        restore(conversation)
+      end)
+    end
+    if state ~= current or not valid() then return end
+    if not records then
+      current.session_selecting = false
+      if not auto then notify(err or "Could not load sessions") end
+      return
+    end
+    local known = {}
+    for _, record in ipairs(records) do known[record.id] = true end
+    for _, record in ipairs(sessions.list(current.conversation.directory) or {}) do
+      if not known[record.id] then records[#records + 1] = record end
+    end
+    if auto and #records == 0 then current.session_selecting = false; return end
+    local function timestamp(record)
+      local value = record.updated or 0
+      return value > 100000000000 and value / 1000 or value
+    end
+    table.sort(records, function(a, b) return timestamp(a) > timestamp(b) end)
+    current.session_picker = require("glance.session_picker").open({
+      records = records,
+      current_id = function() return current.conversation.id end,
+      on_close = function() current.session_picker = nil; current.session_selecting = false end,
+      on_new = function()
+        activate(ai.conversation(current.conversation.directory, config.model))
+      end,
+      on_attach = function(record) attach(record.id, record.title) end,
+      on_import = function(id) attach(id) end,
+      on_delete = function(record, done)
+        if current.conversation.busy then
+          notify("A Glance AI request is already running")
+          return done(false)
+        end
+        ai.delete(current.conversation.directory, record.id, function(ok, delete_err)
+          if state ~= current or not valid() then return end
+          if not ok then notify(delete_err or "Could not delete session"); return done(false) end
+          local removed, remove_err = sessions.forget(current.conversation.directory, record.id)
+          if not removed then notify(remove_err) end
+          if current.conversation.id == record.id then
+            activate(ai.conversation(current.conversation.directory, config.model))
           end
-          if #history.children > 0 then
-            current.trees[#current.trees + 1] = { name = "History", root = history }
-            render()
+          for index, item in ipairs(records) do
+            if item.id == record.id then table.remove(records, index); break end
           end
+          done(true)
         end)
-      end)
-    end
-    if choice.import then
-      current.session_selecting = true
-      return vim.ui.input({ prompt = "OpenCode session ID: " }, function(id)
-        if state ~= current or not valid() then return end
-        if not id or vim.trim(id) == "" then current.session_selecting = false; return end
-        attach(vim.trim(id))
-      end)
-    end
-    current.session_selecting = true
-    attach(choice.record.id)
-  end)
+      end,
+    })
   end)
 end
 
@@ -509,18 +588,69 @@ local function show(root, origin, directory)
   vim.wo[win].relativenumber = false
   vim.wo[win].wrap = false
   directory = directory or project_directory(vim.api.nvim_buf_get_name(root.buf))
-  local tree = root and { name = "LSP · " .. root.name, root = root }
-    or { name = "Questions", root = { kind = "section", name = "Project questions", children = {} } }
+  local tree = root and { name = view_names.call_tree, root = root }
   state = {
-    win = win, buf = view, origin = origin, root = tree.root, entries = {},
-    trees = { tree }, active = 1,
+    win = win, buf = view, origin = origin, root = root, entries = {}, lines = { "" },
+    trees = { tree }, active = root and 1 or 0, turns = {}, frame = 1, show_reasoning = true,
     conversation = ai.conversation(directory, config.model),
   }
   local current = state
+  current.chat = chat.open(win, "Ask project · " .. vim.fs.basename(directory))
+  local function selected_scope()
+    local node = selected()
+    if not node or node.kind == "section" then return end
+    local symbol, err
+    if node.kind == "location" or (node.kind ~= "symbol" and node.site_path) then
+      local path = node.site_path or node.path
+      local buf = vim.fn.bufadd(path)
+      vim.fn.bufload(buf)
+      local row = (node.site_line or node.line) - 1
+      local text = vim.api.nvim_buf_get_lines(buf, row, row + 1, false)[1]
+      if not text then notify("Source location is no longer available"); return end
+      local col = node.site_col or node.col
+      local encoding = node.entry and node.entry.client.offset_encoding or node.encoding
+      if encoding then col = vim.str_byteindex(text, encoding, col, false) end
+      symbol = { buf = buf, name = node.name, row = row, col = col, name_row = row, name_col = col, end_row = row }
+    else
+      symbol, err = symbol_for(node)
+      if not symbol then notify(err); return end
+    end
+    local path = vim.api.nvim_buf_get_name(symbol.buf)
+    local line = symbol.name_row + 1
+    local relative = vim.fs.relpath(directory, path) or path
+    return { symbol = symbol, label = "Ask about " .. symbol.name:gsub("%s+", " ") .. " · " .. relative .. ":" .. line,
+      key = path .. ":" .. line .. ":" .. symbol.name_col }
+  end
+  local function submit(question, scope, summarize)
+    if state ~= current or not valid() then return false end
+    if current.session_selecting then notify("Choose a Glance session first"); return false end
+    if current.conversation.busy then notify("A Glance AI request is already running"); return false end
+    local turn = { question = question, scope = scope.label, pending = true, status = "Generating…" }
+    current.turns[#current.turns + 1] = turn
+    current.chat.status = nil
+    render()
+    local function finish(answer, err, views)
+      if state ~= current or not valid() then return end
+      turn.pending, turn.status, turn.answer, turn.error = false, nil, answer, err
+      add_views(current, views)
+      render()
+      if answer then refresh_title(current) end
+    end
+    if summarize then
+      ai.summarize(scope.symbol, finish, config.model, current.conversation, progress_for(current, turn))
+    elseif scope.symbol then
+      ai.ask(scope.symbol, question, {}, finish, config.model, current.conversation, progress_for(current, turn))
+    else
+      ai.ask_repo(current.conversation, question, finish, progress_for(current, turn))
+    end
+    return true
+  end
+  current.chat.on_prompt = submit
   current.conversation.on_created = function()
     if state == current and valid() then render() end
   end
   local function switch(direction)
+    if #current.trees == 0 then return end
     local next_index = state.active + direction
     if next_index < 1 then next_index = #state.trees end
     if next_index > #state.trees then next_index = 1 end
@@ -534,6 +664,11 @@ local function show(root, origin, directory)
   vim.keymap.set("n", "[", function() switch(-1) end, { buffer = view, nowait = true })
   vim.keymap.set("n", "q", M.close, { buffer = view })
   vim.keymap.set("n", "<Esc>", M.close, { buffer = view })
+  vim.keymap.set("n", "<Tab>", function()
+    if vim.api.nvim_win_is_valid(current.chat.win) then
+      vim.api.nvim_set_current_win(current.chat.win)
+    end
+  end, { buffer = view })
   vim.keymap.set("n", "<CR>", function()
     local line = vim.api.nvim_win_get_cursor(win)[1]
     local node = selected()
@@ -560,215 +695,74 @@ local function show(root, origin, directory)
       end
     end,
   })
-  vim.keymap.set("n", "v", preview, { buffer = view })
+  vim.keymap.set("n", "v", function()
+    if vim.api.nvim_win_is_valid(current.chat.win) then vim.api.nvim_set_current_win(current.chat.win) end
+  end, { buffer = view })
+  vim.keymap.set("n", "R", function()
+    current.show_reasoning = not current.show_reasoning
+    render()
+  end, { buffer = view })
   vim.keymap.set("n", "S", function() choose_session(current) end, { buffer = view })
   vim.keymap.set("n", "s", function()
-    if current.session_selecting then return notify("Choose a Glance session first") end
-    local node = selected()
-    if not node or node.kind == "section" then return end
-    local symbol, err = symbol_for(node)
-    if not symbol then return notify(err) end
-    if node.summary_ok or node.summary_pending then return end
-    node.summary_pending = true
-    node.summary = "Generating summary…"
-    render()
-    local current = state
-    ai.summarize(symbol, function(text, error_message)
-      if state ~= current or not valid() then return end
-      node.summary_pending = false
-      node.summary_ok = text ~= nil
-      node.summary = text or ("Summary unavailable: " .. (error_message or "unknown error"))
-      render()
-    end, config.model, current.conversation)
+    local scope = selected_scope()
+    if scope then submit("Summarize " .. scope.symbol.name, scope, true) end
   end, { buffer = view })
   vim.keymap.set("n", "a", function()
-    if current.session_selecting then return notify("Choose a Glance session first") end
-    local node = selected()
-    if not node or node.kind == "section" then return end
-    if node.ask_pending then return notify("A question for this symbol is already in progress") end
-    local symbol, err = symbol_for(node)
-    if not symbol then return notify(err) end
-    local current = state
-    vim.ui.input({ prompt = "Ask about " .. node.name .. ": ", default = node.ask_error and node.ask_question or "" },
-      function(input)
-        if state ~= current or not valid() or not input then return end
-        input = vim.trim(input)
-        if input == "" or node.ask_pending then return end
-        node.ask_question, node.ask_error, node.ask_pending = input, nil, true
-        render()
-        ai.ask(symbol, input, node.questions or {}, function(answer, error_message)
-          if state ~= current or not valid() then return end
-          node.ask_pending = false
-          if answer and answer ~= "" then
-            node.questions = node.questions or {}
-            table.insert(node.questions, { question = input, answer = answer })
-            node.ask_question, node.ask_error = nil, nil
-          else
-            node.ask_error = error_message or "Empty answer"
-          end
-          render()
-        end, config.model, current.conversation)
-      end)
-  end, { buffer = view })
-  vim.keymap.set("n", "t", function()
-    if current.session_selecting then return notify("Choose a Glance session first") end
-    local node = selected()
-    if not node or node.kind == "section" then return end
-    local symbol, err = symbol_for(node)
-    if not symbol then return notify(err) end
-    local current = state
-    vim.ui.input({ prompt = "Trace from " .. node.name .. ": " }, function(question)
-      if state ~= current or not valid() or not question or vim.trim(question) == "" then return end
-      if current.conversation.busy then return notify("A Glance AI request is already running") end
-      node.trace_pending = true
-      node.trace_error = "Generating read-only trace…"
-      render()
-      ai.trace(symbol, vim.trim(question), current.conversation, function(text, trace_err)
-        if state ~= current or not valid() then return end
-        node.trace_pending = false
-        if not text then
-          node.trace_error = trace_err or "OpenCode returned no trace"
-          return render()
-        end
-        local tree, parse_err = trace.parse(text, current.conversation.directory)
-        if not tree then
-          node.trace_error = parse_err
-          return render()
-        end
-        node.trace_error = nil
-        current.trees[#current.trees + 1] = { name = tree.name, root = tree }
-        current.active, current.root = #current.trees, tree
-        render()
-        vim.api.nvim_win_set_cursor(current.win, { 2, 0 })
-        trace.verify(tree, function()
-          if state == current and valid() then render() end
-        end)
-      end)
-    end)
+    local scope = selected_scope()
+    if scope then chat.prompt(current.chat, scope) end
   end, { buffer = view })
   render()
-  vim.api.nvim_win_set_cursor(win, { 2, 0 })
   if root then
+    vim.api.nvim_win_set_cursor(win, { 2, 0 })
     populate(root, 0, { [vim.api.nvim_buf_get_name(root.buf) .. ":" .. (root.name_row + 1)] = true })
+  else
+    vim.api.nvim_set_current_win(current.chat.win)
   end
   -- Session listing is asynchronous; opening the LSP tree does not depend on OpenCode.
   choose_session(current, true)
-end
-
-local function ask_repo(question, origin, directory)
-  if not valid() or state.conversation.directory ~= directory then show(nil, origin, directory) end
-  local current = state
-  local tree
-  for _, candidate in ipairs(current.trees) do
-    if candidate.name == "Questions" then tree = candidate; break end
-  end
-  if not tree then
-    tree = { name = "Questions",
-      root = { kind = "section", name = "Project questions", children = {} } }
-    current.trees[#current.trees + 1] = tree
-  end
-  for index, candidate in ipairs(current.trees) do
-    if candidate == tree then current.active = index; break end
-  end
-  current.root = tree.root
-  vim.api.nvim_set_current_win(current.win)
-  if current.conversation.busy then
-    render()
-    return notify("A Glance AI request is already running")
-  end
-  if current.session_selecting then return notify("Choose a Glance session first") end
-  tree.root.ask_question, tree.root.ask_pending, tree.root.ask_error = question, true, nil
-  render()
-  ai.ask_repo(current.conversation, question, function(text, err)
-    if state ~= current or not valid() then return end
-    tree.root.ask_pending = false
-    local answer, files
-    if text then answer, files = repo.parse(text, directory) end
-    if not answer or answer == "" then
-      tree.root.ask_error = err or "OpenCode returned no answer"
-    else
-      tree.root.ask_question, tree.root.ask_error = nil, nil
-      local entry = {
-        kind = "section", name = "? " .. question:gsub("\n", " "):sub(1, 100),
-        summary = answer, children = {},
-      }
-      if #files > 0 then
-        entry.children[1] = {
-          kind = "section", name = "Relevant files", children = files,
-        }
-      end
-      tree.root.children[#tree.root.children + 1] = entry
-    end
-    render()
-  end)
-end
-
-function M.ask()
-  if prompt_win and vim.api.nvim_win_is_valid(prompt_win) then
-    vim.api.nvim_set_current_win(prompt_win)
-    return
-  end
-  local origin = vim.api.nvim_get_current_win()
-  if valid() and origin == state.win then origin = state.origin end
-  if not vim.api.nvim_win_is_valid(origin) then return end
-  vim.api.nvim_set_current_win(origin)
-  local directory = project_directory(vim.api.nvim_buf_get_name(vim.api.nvim_win_get_buf(origin)))
-  local buf = vim.api.nvim_create_buf(false, true)
-  vim.bo[buf].buftype = "nofile"
-  vim.bo[buf].bufhidden = "wipe"
-  vim.bo[buf].swapfile = false
-  local width = math.max(20, math.min(72, vim.o.columns - 4))
-  local win = vim.api.nvim_open_win(buf, true, {
-    relative = "cursor", row = 1, col = 0, width = width, height = 1,
-    style = "minimal", border = "rounded", title = " Glance · Ask project ",
-    title_pos = "center",
-  })
-  prompt_win = win
-  local function close()
-    if vim.api.nvim_win_is_valid(win) then vim.api.nvim_win_close(win, true) end
-    if prompt_win == win then prompt_win = nil end
-    if vim.api.nvim_win_is_valid(origin) then vim.api.nvim_set_current_win(origin) end
-  end
-  local function submit()
-    local question = vim.trim(table.concat(vim.api.nvim_buf_get_lines(buf, 0, -1, false), " "))
-    close()
-    if question ~= "" then ask_repo(question, origin, directory) end
-  end
-  vim.keymap.set("i", "<CR>", submit, { buffer = buf })
-  vim.keymap.set("i", "<Esc>", close, { buffer = buf })
-  vim.keymap.set("n", "<CR>", submit, { buffer = buf })
-  vim.keymap.set("n", "q", close, { buffer = buf })
-  vim.cmd.startinsert()
 end
 
 function M.open()
   opening = opening + 1
   local token = opening
   local origin = vim.api.nvim_get_current_win()
-  if valid() and origin == state.win then origin = state.origin end
+  if valid() and (origin == state.win or origin == state.chat.win or origin == state.chat.prompt_win) then
+    origin = state.origin
+  end
   if not vim.api.nvim_win_is_valid(origin) then return end
   local buf = vim.api.nvim_win_get_buf(origin)
-  if trace.is_test(vim.api.nvim_buf_get_name(buf)) then
-    return notify("Function trees exclude test files")
+  local path = vim.api.nvim_buf_get_name(buf)
+  local directory = project_directory(path)
+  local function display(root)
+    if valid() and state.conversation.directory == directory then
+      if not root then vim.api.nvim_set_current_win(state.chat.win); return end
+      state.origin = origin
+      table.insert(state.trees, { name = view_names.call_tree, root = root })
+      state.active, state.root = #state.trees, root
+      vim.api.nvim_set_current_win(state.win)
+      render()
+      vim.api.nvim_win_set_cursor(state.win, { 2, 0 })
+      populate(root, 0, {})
+    else
+      show(root, origin, directory)
+    end
   end
   local cursor = vim.api.nvim_win_get_cursor(origin)
   local row, col = cursor[1] - 1, cursor[2]
+  local text = vim.api.nvim_buf_get_lines(buf, row, row + 1, false)[1] or ""
+  if repo.is_test(path) or not text:sub(col + 1, col + 1):match("%S") then return display(nil) end
   if symbols.is_reference(buf, row, col) then
     calls.definition_at(buf, row, col, function(root)
       if token ~= opening or not vim.api.nvim_win_is_valid(origin) then return end
       root = root or symbols.at_token(buf, row, col)
-      if not root then return notify("No symbol at cursor") end
-      if trace.is_test(vim.api.nvim_buf_get_name(root.buf)) then
-        return notify("Function trees exclude test files")
-      end
+      if not root or repo.is_test(vim.api.nvim_buf_get_name(root.buf)) then return display(nil) end
       root.site_path = vim.api.nvim_buf_get_name(buf)
       root.site_line, root.site_col = row + 1, col
-      show(root, origin)
+      display(root)
     end)
   else
-    local root, err = symbols.at_cursor(buf, row, col)
-    if not root then return notify(err) end
-    show(root, origin)
+    local root = symbols.at_cursor(buf, row, col)
+    display(root)
   end
 end
 
@@ -780,13 +774,14 @@ function M.setup(opts)
   vim.api.nvim_set_hl(0, "GlanceOutgoing", { default = true, fg = "#4FC3F7", bold = true })
   vim.api.nvim_set_hl(0, "GlanceIncoming", { default = true, fg = "#FFB86C", bold = true })
   vim.api.nvim_set_hl(0, "GlanceLocation", { default = true, link = "Comment" })
+  vim.api.nvim_set_hl(0, "GlanceFilePath", { default = true, link = "Directory" })
+  vim.api.nvim_set_hl(0, "GlanceFileLine", { default = true, fg = "#FFB86C", bold = true })
   vim.api.nvim_set_hl(0, "GlanceJumpLine", { default = true, link = "Visual" })
   vim.api.nvim_set_hl(0, "GlanceSelected", { default = true, link = "Visual" })
   vim.api.nvim_set_hl(0, "GlanceQuestion", { default = true, link = "Statement" })
   vim.api.nvim_set_hl(0, "GlanceAnswer", { default = true, link = "Normal" })
   vim.api.nvim_set_hl(0, "GlanceError", { default = true, link = "DiagnosticError" })
-  vim.api.nvim_set_hl(0, "GlanceProposal", { default = true, fg = "#C792EA", italic = true })
-  vim.api.nvim_set_hl(0, "GlanceVerified", { default = true, link = "DiagnosticOk" })
+  vim.api.nvim_set_hl(0, "GlanceProgress", { default = true, link = "Comment" })
   vim.api.nvim_set_hl(0, "GlanceMarkdownHeading", { default = true, link = "Title" })
   vim.api.nvim_set_hl(0, "GlanceMarkdownCode", { default = true, link = "String" })
   vim.api.nvim_set_hl(0, "GlanceMarkdownFence", { default = true, link = "Comment" })
@@ -797,10 +792,14 @@ function M.setup(opts)
   local group = vim.api.nvim_create_augroup("Glance", { clear = true })
   vim.api.nvim_create_autocmd("WinResized", {
     group = group,
-    callback = function() if valid() then render() end end,
+    callback = function()
+      if valid() then
+        chat.resize(state.chat)
+        render()
+      end
+    end,
   })
   vim.api.nvim_create_user_command("Glance", M.open, { desc = "Explore the symbol under the cursor" })
-  vim.api.nvim_create_user_command("GlanceAsk", M.ask, { desc = "Ask OpenCode about the project" })
 end
 
 return M

@@ -5,7 +5,7 @@ local function fail_all(reason)
   local callbacks = pending
   pending, job, partial = {}, nil, ""
   vim.schedule(function()
-    for _, callback in pairs(callbacks) do callback(nil, reason) end
+    for _, request in pairs(callbacks) do request.callback(nil, reason) end
   end)
 end
 
@@ -13,10 +13,16 @@ local function line_received(line)
   if line == "" then return end
   local ok, response = pcall(vim.json.decode, line)
   if not ok or type(response) ~= "table" then return end
-  local callback = pending[response.id]
-  if not callback then return end
+  local request = pending[response.id]
+  if not request then return end
+  if response.progress then
+    if request.progress then vim.schedule(function()
+      if pending[response.id] == request then request.progress(response.progress) end
+    end) end
+    return
+  end
   pending[response.id] = nil
-  vim.schedule(function() callback(response.output, response.error) end)
+  vim.schedule(function() request.callback(response.output, response.error) end)
 end
 
 local function start()
@@ -48,12 +54,12 @@ local function start()
   return true
 end
 
-function M.request(directory, method, input, callback)
+function M.request(directory, method, input, callback, progress)
   local ok, err = start()
   if not ok then return callback(nil, err) end
   next_id = next_id + 1
   local id = next_id
-  pending[id] = callback
+  pending[id] = { callback = callback, progress = progress }
   local sent = vim.fn.chansend(job, vim.json.encode({
     id = id, directory = directory, method = method,
     input = input and next(input) and input or vim.empty_dict(),
@@ -67,7 +73,7 @@ function M.request(directory, method, input, callback)
     if not waiting then return end
     pending[id] = nil
     vim.fn.chansend(job, vim.json.encode({ method = "cancel", input = { id = id } }) .. "\n")
-    waiting(nil, "OpenCode request timed out")
+    waiting.callback(nil, "OpenCode request timed out")
   end, 180000)
 end
 

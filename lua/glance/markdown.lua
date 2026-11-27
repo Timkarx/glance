@@ -1,29 +1,5 @@
 local M = {}
 
-local function wrap_words(text, width)
-  local result, current = {}, ""
-  local function flush()
-    if current ~= "" then result[#result + 1] = current; current = "" end
-  end
-  for word in text:gmatch("%S+") do
-    if current ~= "" then
-      if vim.fn.strdisplaywidth(current .. " " .. word) <= width then
-        current = current .. " " .. word
-        word = ""
-      else
-        flush()
-      end
-    end
-    for index = 0, vim.fn.strchars(word) - 1 do
-      local char = vim.fn.strcharpart(word, index, 1)
-      if current ~= "" and vim.fn.strdisplaywidth(current .. char) > width then flush() end
-      current = current .. char
-    end
-  end
-  flush()
-  return #result > 0 and result or { "" }
-end
-
 local function wrap_code(text, width)
   local result, current = {}, ""
   for index = 0, vim.fn.strchars(text) - 1 do
@@ -36,6 +12,52 @@ local function wrap_code(text, width)
   end
   result[#result + 1] = current
   return result
+end
+
+local function wrap_inline(text, width)
+  local plain, marks = M.inline(text)
+  local result, current, highlights = {}, "", {}
+  local function flush()
+    if current ~= "" then
+      result[#result + 1] = { text = current, marks = highlights }
+      current, highlights = "", {}
+    end
+  end
+  for start, word in plain:gmatch("()(%S+)()") do
+    local separator = current ~= "" and " " or ""
+    if current ~= "" and vim.fn.strdisplaywidth(current .. separator .. word) > width then
+      flush()
+      separator = ""
+    end
+    -- Long words must break too; highlights refer to display bytes, not source bytes.
+    local offset = 0
+    for index = 0, vim.fn.strchars(word) - 1 do
+      local char = vim.fn.strcharpart(word, index, 1)
+      if current ~= "" and vim.fn.strdisplaywidth(current .. (offset == 0 and separator or "") .. char) > width then
+        flush()
+        separator = ""
+      end
+      if offset == 0 then current = current .. separator end
+      local position = #current
+      current = current .. char
+      local source = start - 1 + offset
+      for _, mark in ipairs(marks) do
+        if source >= mark.start and source < mark.finish then
+          local last = highlights[#highlights]
+          if last and last.group == mark.group and last.finish == position then
+            last.finish = position + #char
+          else
+            highlights[#highlights + 1] = {
+              start = position, finish = position + #char, group = mark.group,
+            }
+          end
+        end
+      end
+      offset = offset + #char
+    end
+  end
+  flush()
+  return #result > 0 and result or { { text = "", marks = {} } }
 end
 
 -- Return display text and byte-indexed highlights for simple inline Markdown.
@@ -69,12 +91,12 @@ function M.render(text, prefix, width)
   local function add(content, kind, marker, code)
     marker = marker or ""
     local available = math.max(1, width - vim.fn.strdisplaywidth(prefix .. marker))
-    local segments = code and wrap_code(content, available) or wrap_words(content, available)
+    local segments = code and wrap_code(content, available) or wrap_inline(content, available)
     for index, segment in ipairs(segments) do
       local lead = index == 1 and marker or string.rep(" ", vim.fn.strdisplaywidth(marker))
       local display, marks
       if code then display, marks = segment, {}
-      else display, marks = M.inline(segment) end
+      else display, marks = segment.text, segment.marks end
       result[#result + 1] = {
         text = prefix .. lead .. display,
         kind = kind,

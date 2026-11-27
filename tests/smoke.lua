@@ -73,8 +73,22 @@ glance.setup({ width = 48, max_depth = 3 })
 
 local function wait_for(text)
   assert(vim.wait(500, function()
-    return table.concat(vim.api.nvim_buf_get_lines(0, 0, -1, false), "\n"):find(text, 1, true) ~= nil
+    for _, win in ipairs(vim.api.nvim_tabpage_list_wins(0)) do
+      if table.concat(vim.api.nvim_buf_get_lines(vim.api.nvim_win_get_buf(win), 0, -1, false), "\n")
+          :find(text, 1, true) then return true end
+    end
+    return false
   end), "Missing " .. text)
+end
+
+local function conversation()
+  for _, win in ipairs(vim.api.nvim_tabpage_list_wins(0)) do
+    local buf = vim.api.nvim_win_get_buf(win)
+    if vim.bo[buf].filetype == "markdown" and vim.bo[buf].buftype == "nofile" then
+      return win, vim.api.nvim_buf_get_lines(buf, 0, -1, false)
+    end
+  end
+  error("Missing Markdown conversation")
 end
 
 -- A variable use resolves to its declaration, and references across files open by default.
@@ -206,72 +220,116 @@ ai.summarize = function(_, cb)
 end
 vim.api.nvim_feedkeys("s", "x", false)
 wait_for("A longer summary")
+assert(table.concat(select(2, conversation()), "\n"):find("A longer summary", 1, true))
 vim.api.nvim_win_set_width(0, 24)
 vim.api.nvim_exec_autocmds("WinResized", {})
 for _, line in ipairs(vim.api.nvim_buf_get_lines(0, 0, -1, false)) do
-  if line:find("│", 1, true) then assert(vim.fn.strdisplaywidth(line) <= 24) end
+  assert(vim.fn.strdisplaywidth(line) <= 24, line)
 end
 ai.summarize = original_summary
 glance.close()
 
--- Questions and follow-ups appear inline and keep separate per-symbol histories.
+-- Pending generations animate, accept streamed text and opt-in reasoning, then settle.
+vim.api.nvim_win_set_cursor(0, { 4, 2 })
+glance.open()
+local finish_summary, send_progress
+ai.summarize = function(_, cb, _, _, progress)
+  finish_summary, send_progress = cb, progress
+end
+vim.api.nvim_feedkeys("s", "x", false)
+assert(vim.wo[conversation()].winbar:find("Generating…", 1, true))
+local tree_cursor = vim.api.nvim_win_get_cursor(0)
+local first_frame = vim.wo[conversation()].winbar
+assert(vim.wait(500, function()
+  return vim.wo[conversation()].winbar ~= first_frame
+end), "spinner did not animate")
+assert(vim.deep_equal(vim.api.nvim_win_get_cursor(0), tree_cursor),
+  "spinner moved the tree cursor")
+send_progress({ status = "Writing answer…", text = "Partial summary", reasoning = "Model note",
+  steps = { { kind = "tool", text = "read · src/" .. string.rep("long-directory/", 4) },
+    { kind = "reasoning", text = "Model note" }, { kind = "text", text = "Partial summary" } } })
+wait_for("Partial summary")
+wait_for("Model note")
+local chat_win = conversation()
+local chat_cursor = vim.api.nvim_win_get_cursor(chat_win)
+vim.api.nvim_win_set_cursor(chat_win, { 2, 0 })
+assert(vim.wait(350, function()
+  return vim.api.nvim_win_get_cursor(chat_win)[1] == 2
+end), "streaming moved the conversation cursor")
+vim.api.nvim_win_set_cursor(chat_win, chat_cursor)
+vim.api.nvim_win_set_width(0, 20)
+vim.api.nvim_exec_autocmds("WinResized", {})
+for _, line in ipairs(vim.api.nvim_buf_get_lines(0, 0, -1, false)) do
+  assert(vim.fn.strdisplaywidth(line) <= 20, line)
+end
+local small_win = conversation()
+assert(vim.wo[small_win].winbar:find("read · src/", 1, true))
+vim.api.nvim_feedkeys("R", "x", false)
+assert(not table.concat(select(2, conversation()), "\n"):find("Model note", 1, true))
+finish_summary("Final summary")
+wait_for("Final summary")
+assert(vim.api.nvim_buf_get_lines(0, 0, 1, false)[1]:find("Glance", 1, true))
+send_progress({ status = "Late", text = "Stale summary", reasoning = "" })
+assert(not table.concat(vim.api.nvim_buf_get_lines(0, 0, -1, false), "\n"):find("Stale summary", 1, true))
+ai.summarize = original_summary
+glance.close()
+send_progress({ status = "Late", text = "Closed", reasoning = "" })
+
+-- Symbol questions use the shared composer and keep answers in the Markdown chat.
 vim.cmd("edit " .. vim.fn.fnameescape(other))
 vim.bo.filetype = "lua"
 vim.api.nvim_win_set_cursor(0, { 1, 16 })
 glance.open()
-local original_input, original_ask = vim.ui.input, ai.ask
-local inputs = { "What does this do?", "Why return nested?", "Will this fail?", "Will this fail?" }
-local histories, defaults = {}, {}
-vim.ui.input = function(options, cb)
-  defaults[#defaults + 1] = options.default
-  cb(table.remove(inputs, 1))
-end
-ai.ask = function(_, question, turns, cb)
-  histories[#histories + 1] = #turns
-  if question == "Will this fail?" and #histories == 3 then cb(nil, "Provider unavailable")
-  elseif #histories == 1 then cb("# Heading\n- **bold** and `code`\n```lua\n  return 42\n```")
-  else cb("This response explains the selected function and wraps in the narrow view.", nil) end
-end
-for _, expected in ipairs({ "What does this do?", "Why return nested?", "Provider unavailable",
-    "Will this fail?" }) do
-  vim.api.nvim_win_set_cursor(0, { 2, 0 })
+view = vim.api.nvim_get_current_win()
+local original_ask = ai.ask
+local function ask_scoped(question)
+  vim.api.nvim_set_current_win(view)
   vim.api.nvim_feedkeys("a", "x", false)
-  wait_for(expected)
+  assert(vim.bo.filetype == "glance_input")
+  vim.api.nvim_buf_set_lines(0, 0, -1, false, { question })
+  vim.api.nvim_feedkeys(vim.keycode("<CR>"), "x", false)
 end
-assert(vim.deep_equal(histories, { 0, 1, 2, 2 }))
-assert(defaults[4] == "Will this fail?")
-lines = vim.api.nvim_buf_get_lines(0, 0, -1, false)
+local last_symbol, asked = nil, 0
+ai.ask = function(symbol, question, _, cb)
+  last_symbol, asked = symbol.name, asked + 1
+  if asked == 3 then cb(nil, "Provider unavailable")
+  else cb("# Heading\n- **bold** and `code`\n```lua\n  return 42\n```") end
+end
+for _, question in ipairs({ "What does this do?", "Why return nested?", "Will this fail?", "Will this fail?" }) do
+  vim.api.nvim_win_set_cursor(view, { 2, 0 })
+  ask_scoped(question)
+end
+vim.api.nvim_set_current_win(view)
+chat_win, lines = conversation()
 local count = 0
 for _, line in ipairs(lines) do
-  if line:find("? Will this fail?", 1, true) then count = count + 1 end
+  if line:find("> Will this fail?", 1, true) then count = count + 1 end
 end
-assert(count == 1)
-assert(table.concat(lines, "\n"):find("• bold and code", 1, true))
-local formatting = {}
-for _, mark in ipairs(vim.api.nvim_buf_get_extmarks(0, vim.api.nvim_get_namespaces().glance,
-  0, -1, { details = true })) do
-  formatting[mark[4].hl_group] = true
+assert(count == 2, "failed question and its retry should both appear in the session chat")
+assert(table.concat(lines, "\n"):find("- **bold** and `code`", 1, true))
+assert(vim.bo[vim.api.nvim_win_get_buf(chat_win)].filetype == "markdown")
+local roles = { You = 0, Assistant = 0 }
+for _, mark in ipairs(vim.api.nvim_buf_get_extmarks(vim.api.nvim_win_get_buf(chat_win),
+    vim.api.nvim_get_namespaces().glance_chat, 0, -1, {})) do
+  local label = lines[mark[2] + 1]
+  if roles[label] then roles[label] = roles[label] + 1 end
 end
-assert(formatting.GlanceMarkdownHeading and formatting.GlanceMarkdownStrong
-  and formatting.GlanceMarkdownInlineCode and formatting.GlanceMarkdownCode)
+assert(roles.You == 4 and roles.Assistant == 4, "every turn has two highlighted roles")
 local answer_line
 for i, line in ipairs(lines) do
   if line:find("return 42", 1, true) then answer_line = i; break end
 end
 assert(answer_line)
-vim.api.nvim_win_set_cursor(0, { answer_line, 0 })
+vim.api.nvim_win_set_cursor(0, { 2, 0 })
 vim.api.nvim_feedkeys("v", "x", false)
 assert(vim.bo.filetype == "markdown")
-assert(vim.api.nvim_buf_get_lines(0, 0, 1, false)[1] == "# Heading")
-assert(vim.api.nvim_buf_get_lines(0, 2, 3, false)[1] == "```lua")
-vim.api.nvim_feedkeys("q", "x", false)
+assert(table.concat(vim.api.nvim_buf_get_lines(0, 0, -1, false), "\n"):find("# Heading", 1, true))
+vim.api.nvim_set_current_win(view)
 assert(vim.bo.filetype == "glance")
 vim.api.nvim_win_set_width(0, 24)
 vim.api.nvim_exec_autocmds("WinResized", {})
 for _, line in ipairs(vim.api.nvim_buf_get_lines(0, 0, -1, false)) do
-  if line:find("? ", 1, true) or line:find("│ ", 1, true) then
-    assert(vim.fn.strdisplaywidth(line) <= 24)
-  end
+  assert(vim.fn.strdisplaywidth(line) <= 24, line)
 end
 lines = vim.api.nvim_buf_get_lines(0, 0, -1, false)
 local nested_line
@@ -280,10 +338,9 @@ for i, line in ipairs(lines) do
 end
 assert(nested_line)
 vim.api.nvim_win_set_cursor(0, { nested_line, 0 })
-vim.ui.input = function(_, cb) cb("What about nested?") end
-vim.api.nvim_feedkeys("a", "x", false)
-assert(histories[#histories] == 0)
-vim.ui.input, ai.ask = original_input, original_ask
+ask_scoped("What about nested?")
+assert(last_symbol == "nested")
+ai.ask = original_ask
 glance.close()
 
 -- Symbol requests carry a location, not a pasted definition.
@@ -306,9 +363,8 @@ assert(submitted.input.target.path == vim.fn.fnamemodify(other, ":."))
 assert(submitted.input.target.snapshot == nil)
 transport.request = original_request
 vim.cmd("edit tests/fixtures/symbols.lua")
-local excluded = vim.api.nvim_get_current_win()
 glance.open()
-assert(vim.api.nvim_get_current_win() == excluded and vim.bo.filetype ~= "glance",
-  "Opening a test file must not create a function tree")
+assert(vim.bo.filetype == "markdown", "Test files should open project chat without a tree")
+glance.close()
 vim.fn.delete(fixture_dir, "rf")
 print("glance smoke test passed")
