@@ -2,6 +2,26 @@
 local M = {}
 local ns = vim.api.nvim_create_namespace("glance_chat")
 
+-- Even with laststatus=0, stacked splits paint the row between windows
+-- using StatusLine or StatusLineNC. Blend that row into the owning pane.
+local function blend_split_divider(win)
+  vim.wo[win].statusline = " "
+  vim.api.nvim_win_call(win, function()
+    local highlights = vim.opt_local.winhighlight:get()
+    highlights.StatusLine = highlights.Normal or "Normal"
+    highlights.StatusLineNC = highlights.NormalNC or highlights.Normal or "NormalNC"
+    vim.opt_local.winhighlight = highlights
+  end)
+end
+
+-- Draw pane borders in window chrome, outside the selectable/copyable text.
+local function pane_border(win, label)
+  local text = "╭─ " .. label:gsub("%s+", " ") .. " "
+  local fill = math.max(1, vim.api.nvim_win_get_width(win) - vim.fn.strdisplaywidth(text) - 1)
+  local bar = "%#GlancePaneBorder#" .. text:gsub("%%", "%%%%") .. "%<" .. string.rep("─", fill) .. "╮"
+  if vim.wo[win].winbar ~= bar then vim.wo[win].winbar = bar end
+end
+
 local function has_input(chat)
   return chat.prompt_win and vim.api.nvim_win_is_valid(chat.prompt_win)
 end
@@ -48,12 +68,17 @@ end
 
 local function style_input(chat)
   local opts = vim.wo[chat.prompt_win]
+  opts.statusline = " "
   opts.number, opts.relativenumber, opts.signcolumn = false, false, "no"
   opts.winfixwidth, opts.list, opts.sidescrolloff = true, false, 0
   opts.foldcolumn, opts.showbreak = "0", ""
   opts.wrap, opts.linebreak, opts.breakindent = true, true, false
-  opts.winbar = chat.floating and "" or " " .. chat.scope.label:gsub("%%", "%%%%") .. "%=%<Enter send"
-  if chat.floating then vim.api.nvim_win_set_config(chat.prompt_win, { title = chat.scope.label }) end
+  if chat.floating then
+    opts.winbar = ""
+    vim.api.nvim_win_set_config(chat.prompt_win, { title = " Input · " .. chat.scope.label .. " " })
+  else
+    pane_border(chat.prompt_win, "Input · " .. chat.scope.label .. " · Enter send")
+  end
 end
 
 function M.select_scope(chat, scope)
@@ -73,6 +98,8 @@ end
 
 function M.resize(chat)
   if not chat or not vim.api.nvim_win_is_valid(chat.win) then return end
+  pane_border(chat.tree_win, "View")
+  pane_border(chat.win, chat.activity or "AI Chat")
   local height = vim.api.nvim_win_get_height(chat.win)
   if has_input(chat) and not chat.floating and height < 5 and vim.api.nvim_get_current_win() ~= chat.prompt_win then
     vim.api.nvim_win_close(chat.prompt_win, true)
@@ -83,6 +110,7 @@ function M.resize(chat)
     chat.prompt_win = vim.api.nvim_open_win(chat.input, false, {
       win = chat.win, split = "below", height = 1,
     })
+    blend_split_divider(chat.prompt_win)
     style_input(chat)
   end
   if not has_input(chat) then return end
@@ -91,6 +119,8 @@ function M.resize(chat)
   if chat.floating then
     local width = math.max(1, vim.api.nvim_win_get_width(chat.win) - 2)
     if vim.api.nvim_win_get_width(win) ~= width then vim.api.nvim_win_set_config(win, { width = width }) end
+  else
+    pane_border(win, "Input · " .. chat.scope.label .. " · Enter send")
   end
   local rows = vim.api.nvim_win_text_height(win, {}).all
   local header = vim.fn.getwininfo(win)[1].winbar
@@ -100,6 +130,7 @@ function M.resize(chat)
 end
 
 function M.open(tree_win, project_label)
+  blend_split_divider(tree_win)
   local split
   local nui_ok, Split = pcall(require, "nui.split")
   local win
@@ -120,6 +151,7 @@ function M.open(tree_win, project_label)
   end
   local buf = split and split.bufnr or vim.api.nvim_create_buf(false, true)
   vim.api.nvim_win_set_buf(win, buf)
+  blend_split_divider(win)
   vim.bo[buf].buftype = "nofile"
   vim.bo[buf].bufhidden = "wipe"
   vim.bo[buf].swapfile = false
@@ -147,7 +179,7 @@ function M.open(tree_win, project_label)
   vim.wo[win].sidescrolloff = 0
   vim.wo[win].winbar = ""
   local project = { label = project_label or "Ask project", key = "project" }
-  local chat = { win = win, buf = buf, split = split, lines = { "" }, drafts = {}, scope = project, project = project }
+  local chat = { win = win, tree_win = tree_win, buf = buf, split = split, lines = { "" }, drafts = {}, scope = project, project = project }
   setup_input(chat)
   M.resize(chat)
   vim.keymap.set("n", "q", function() require("glance").close() end, { buffer = buf })
@@ -240,7 +272,7 @@ function M.render(chat, turns, show_reasoning, frame, title)
     if turn.error then label("Answer unavailable: " .. turn.error, "DiagnosticError") end
     lines[#lines + 1] = ""
   end
-  local winbar = activity and ("%#Comment#%<" .. activity:gsub("%s+", " "):gsub("%%", "%%%%")) or ""
+  chat.activity = activity and ("AI Chat · " .. activity) or nil
   if #turns == 0 and not chat.status then
     lines[3] = "No conversation yet. Press `i` to ask this session."
   end
@@ -273,7 +305,7 @@ function M.render(chat, turns, show_reasoning, frame, title)
       else vim.fn.winrestview(view) end
     end)
   end
-  if vim.wo[chat.win].winbar ~= winbar then vim.wo[chat.win].winbar = winbar end
+  pane_border(chat.win, chat.activity or "AI Chat")
   chat.lines, chat.groups = lines, groups
 end
 

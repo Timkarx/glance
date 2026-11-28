@@ -59,8 +59,10 @@ The sidebar has two partitions. The top shows the view type and position (for ex
 | OpenCode tool | Top-pane view |
 | --- | --- |
 | `glance_show_call_tree` | Callers or callees from the attached language server, bounded by the requested depth and Glance limits. |
-| `glance_show_locations` | Labeled source links grouped by file, with excerpts. |
-| `glance_show_walkthrough` | A numbered sequence of explanations linked to source. |
+| `glance_show_locations` | Identifiers grouped by file, with indented descriptions underneath, followed by source ranges and excerpts. |
+| `glance_show_walkthrough` | Numbered identifiers with indented descriptions underneath, followed by the execution environment (Browser, Server, Lambda, Other or Unknown) and linked source range. |
+
+Click or press `<CR>` on any line of an entry to preview its inclusive source range. The whole entry stays selected even when it wraps. Select it again to focus the source at the start of the operation. Older saved links without a range still preview one line.
 | `glance_show_diagram` | Components with labeled arrows to their destinations; linked nodes and destinations are navigable. |
 | `glance_show_type_layout` | Fields from supported Tree-sitter declarations. In byte mode, an attached clangd supplies the size, alignment, offsets and padding it reports for the configured target. Without that metadata Glance shows source fields and marks the compiler layout unavailable. |
 

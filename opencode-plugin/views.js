@@ -37,7 +37,15 @@ const location = object(
   },
   ["path", "line"],
 );
-const labeledLocation = object({ label: string, location });
+const operation = {
+  symbol: { ...string, description: "Enclosing symbol name, qualified when useful. Use 'Module scope' for top-level operations." },
+  label: { ...string, description: "Brief explanation of what happens here, without repeating the symbol name." },
+  location: object({
+    path: location.properties.path,
+    startLine: { type: "integer", minimum: 1, description: "First line of the smallest contiguous range performing this operation (one-based)." },
+    endLine: { type: "integer", minimum: 1, description: "Last line, inclusive. Equal to startLine for one line." },
+  }),
+};
 const identifierLocation = object(location.properties);
 
 export const viewTools = {
@@ -57,12 +65,15 @@ export const viewTools = {
   locations: {
     description:
       "Show an unordered set of labeled source links grouped by file.",
-    input: object({ title: string, locations: list(labeledLocation) }),
+    input: object({ title: string, locations: list(object(operation)) }),
   },
   walkthrough: {
     description:
-      "Guide the reader through one ordered path. Explain each step at its source location.",
-    input: object({ title: string, steps: list(labeledLocation) }),
+      "Guide the reader through one ordered execution path. Identify each step's runtime from evidence such as client entry points, server routes or Lambda event bindings. Use Other for a known different runtime, Unknown when uncertain.",
+    input: object({ title: string, steps: list(object({
+      ...operation,
+      environment: choice("Server", "Lambda", "Browser", "Other", "Unknown"),
+    })) }),
   },
   diagram: {
     description:
@@ -113,6 +124,9 @@ export async function validateView(kind, input, checkLocation) {
   }
   const entries = input.locations || input.steps || input.nodes || [input];
   for (const entry of entries) {
+    if ((kind === "walkthrough" || kind === "locations") && entry.location.endLine < entry.location.startLine) {
+      throw new Error("endLine must be greater than or equal to startLine");
+    }
     if (entry.location) await checkLocation(entry.location);
   }
 }

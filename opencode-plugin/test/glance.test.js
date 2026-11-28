@@ -198,9 +198,10 @@ test("plugin owns session policy, context and scoped chat workflow", async () =>
     const created = await handlers.sessionsCreate({})
     const context = { sessionID: created.sessionID }
     const location = { path: "handler.js", line: 1, character: 9 }
+    const operation = { symbol: "run", label: "Entry", location: { path: "handler.js", startLine: 1, endLine: 1 } }
     const payloads = {
-      locations: { locations: [{ label: "Entry", location }] },
-      walkthrough: { steps: [{ label: "Start", location }] },
+      locations: { locations: [operation] },
+      walkthrough: { steps: [{ ...operation, environment: "Unknown" }] },
       call_tree: { direction: "callees", location },
       diagram: { nodes: [{ id: "a", label: "Entry", location }, { id: "b", label: "Output" }],
         edges: [{ from: "a", to: "b", label: "writes" }] },
@@ -218,6 +219,9 @@ test("plugin owns session policy, context and scoped chat workflow", async () =>
       edges: [{ from: "a", to: "missing", label: "invalid" }] }, context), /declared nodes/)
     await assert.rejects(tools.get("glance_show_locations").execute(payloads.locations,
       { sessionID: "ses_unknown" }), /not found/)
+    await assert.rejects(tools.get("glance_show_locations").execute({ locations: [
+      { ...operation, location: { path: "handler.js", startLine: 2, endLine: 1 } },
+    ] }, context), /endLine/)
     assert.equal(created.sessionID, "ses_test")
     assert.equal(archive, true)
     assert.equal(sessions.get(created.sessionID).title, undefined)

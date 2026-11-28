@@ -18,12 +18,35 @@ local function link(directory, loc, label)
   local buf = vim.fn.bufadd(path)
   vim.fn.bufload(buf)
   if vim.bo[buf].filetype == "" then vim.bo[buf].filetype = vim.filetype.match({ filename = path }) or "" end
-  local text = vim.api.nvim_buf_get_lines(buf, loc.line - 1, loc.line, false)[1]
+  local line = loc.startLine or loc.line
+  local last = loc.endLine or line
+  if last < line or last > vim.api.nvim_buf_line_count(buf) then return section(label .. " (range unavailable)") end
+  local text = vim.api.nvim_buf_get_lines(buf, line - 1, line, false)[1]
   if not text or (loc.character or 0) > vim.str_utfindex(text, "utf-16") then
     return section(label .. " (position unavailable)")
   end
   return { kind = "location", name = label, type_label = "↳", path = path, buf = buf,
-    line = loc.line, col = vim.str_byteindex(text, "utf-16", loc.character or 0), children = {} }
+    line = line, end_line = loc.endLine, col = vim.str_byteindex(text, "utf-16", loc.character or 0), children = {} }
+end
+
+local function operation(directory, item, number)
+  local label = item.symbol or item.location.path
+  if number then
+    label = number .. ". " .. label
+  end
+  local row = link(directory, item.location, label)
+  row.description = item.label
+  if not row.buf then return row end
+  row.symbol_name = item.symbol
+  local range = tostring(row.line)
+  if row.end_line and row.end_line ~= row.line then range = range .. "–" .. row.end_line end
+  if number then
+    row.detail = "[" .. (item.environment or "Unknown") .. "] " .. item.location.path .. ":" .. range
+  else
+    local excerpt = vim.api.nvim_buf_get_lines(row.buf, row.line - 1, row.line, false)[1]
+    row.detail = range .. "  " .. vim.trim(excerpt)
+  end
+  return row
 end
 
 local function call_tree(node, data, config, directory, refresh)
@@ -133,17 +156,11 @@ function M.build(view, directory, config, refresh)
         groups[path].file_group = true
         table.insert(root.children, groups[path])
       end
-      local row = link(directory, item.location, item.label)
-      if row.buf then
-        local text = vim.api.nvim_buf_get_lines(row.buf, row.line - 1, row.line, false)[1]
-        row.name = row.line .. "  " .. item.label
-        row.children = { section(vim.trim(text)) }
-      end
-      table.insert(groups[path].children, row)
+      table.insert(groups[path].children, operation(directory, item))
     end
   elseif kind == "walkthrough" then
     for i, step in ipairs(data.steps) do
-      table.insert(root.children, link(directory, step.location, i .. ". " .. step.label))
+      table.insert(root.children, operation(directory, step, i))
     end
   elseif kind == "diagram" then
     local nodes, rows = {}, {}

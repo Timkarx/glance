@@ -134,10 +134,24 @@ local function render()
       end
     end
     for index, line in ipairs(wrapped) do
-      add(line, node, index == 1, relation, node.file_group and "file-path" or nil,
+      add(line, node, index == 1, relation, node.detail and "operation" or node.file_group and "file-path" or nil,
         nil, #prefix)
     end
-    for _, child in ipairs(node.children or {}) do visit(child, depth + 1, relation) end
+    if node.description then
+      local padding = string.rep(" ", math.min(#indent + 2, width - 1))
+      for _, part in ipairs(wrap(node.description, width - #padding)) do
+        add(padding .. part, node, false, relation, "operation-description")
+      end
+    end
+    if node.detail then
+      for _, part in ipairs(wrap(node.detail, width - #indent)) do
+        add(indent .. part, node, false, relation, "operation-detail")
+      end
+    end
+    for index, child in ipairs(node.children or {}) do
+      if index > 1 and (child.description or child.file_group) then add("", nil) end
+      visit(child, depth + 1, relation)
+    end
   end
   if state.root then visit(state.root, 0) end
   if not vim.deep_equal(state.lines, lines) then
@@ -168,6 +182,9 @@ local function render()
           line - 1, entry.detail.location_end, -1)
       else
         local group = entry.role == "file-path" and "GlanceFilePath"
+          or entry.role == "operation" and "GlanceDefinition"
+          or entry.role == "operation-description" and "GlanceWalkthroughDescription"
+          or entry.role == "operation-detail" and "GlanceLocation"
           or entry.role == "error" and "GlanceError" or "GlanceProgress"
         vim.api.nvim_buf_add_highlight(state.buf, ns, group, line - 1, 0, -1)
       end
@@ -201,11 +218,13 @@ local function render()
   end
   vim.api.nvim_buf_clear_namespace(state.buf, selection_ns, 0, -1)
   if state.preview then
-    local entry = entries[state.preview.line]
-    if entry and entry.node == state.preview.node and entry.primary then
-      vim.api.nvim_buf_set_extmark(state.buf, selection_ns, state.preview.line - 1, 0, {
-        line_hl_group = "GlanceSelected",
-      })
+    local entry = entries[vim.api.nvim_win_get_cursor(state.win)[1]]
+    if entry and entry.node == state.preview then
+      for line, part in ipairs(entries) do
+        if part.node == state.preview then
+          vim.api.nvim_buf_set_extmark(state.buf, selection_ns, line - 1, 0, { line_hl_group = "GlanceSelected" })
+        end
+      end
     else
       state.preview = nil
     end
@@ -253,6 +272,9 @@ local function navigate(node, use, focus)
   end)
   if not ok then return notify(tostring(err)) end
   local buf = vim.api.nvim_win_get_buf(target)
+  if node.end_line and node.end_line > vim.api.nvim_buf_line_count(buf) then
+    return notify("Source range is no longer available")
+  end
   if encoding then
     local text = vim.api.nvim_buf_get_lines(buf, row - 1, row, false)[1] or ""
     col = vim.str_byteindex(text, encoding, col)
@@ -265,6 +287,8 @@ local function navigate(node, use, focus)
   end
   vim.api.nvim_buf_set_extmark(buf, jump_ns, row - 1, 0, {
     line_hl_group = "GlanceJumpLine", priority = 200,
+    end_row = node.end_line, hl_group = node.end_line and "GlanceJumpLine" or nil,
+    hl_eol = node.end_line ~= nil,
   })
   highlighted = buf
   if focus then vim.api.nvim_set_current_win(target) end
@@ -610,7 +634,8 @@ local function show(root, origin, directory)
       local col = node.site_col or node.col
       local encoding = node.entry and node.entry.client.offset_encoding or node.encoding
       if encoding then col = vim.str_byteindex(text, encoding, col, false) end
-      symbol = { buf = buf, name = node.name, row = row, col = col, name_row = row, name_col = col, end_row = row }
+      symbol = { buf = buf, name = node.symbol_name or node.name, row = row, col = col, name_row = row,
+        name_col = col, end_row = node.end_line and node.end_line - 1 or row }
     else
       symbol, err = symbol_for(node)
       if not symbol then notify(err); return end
@@ -669,19 +694,22 @@ local function show(root, origin, directory)
       vim.api.nvim_set_current_win(current.chat.win)
     end
   end, { buffer = view })
-  vim.keymap.set("n", "<CR>", function()
-    local line = vim.api.nvim_win_get_cursor(win)[1]
+  local function select_entry()
     local node = selected()
     if not node or node.kind == "section" then return end
-    if current.preview and current.preview.node == node and current.preview.line == line then
+    if current.preview == node then
       if navigate(node, true, true) then clear_preview() end
     elseif navigate(node, true, false) then
-      clear_preview()
-      current.preview = { node = node, line = line }
-      vim.api.nvim_buf_set_extmark(view, selection_ns, line - 1, 0, {
-        line_hl_group = "GlanceSelected",
-      })
+      current.preview = node
+      render()
     end
+  end
+  vim.keymap.set("n", "<CR>", select_entry, { buffer = view })
+  -- Let the native mouse press focus the clicked window and position the cursor.
+  vim.keymap.set("n", "<LeftRelease>", function()
+    local mouse = vim.fn.getmousepos()
+    if mouse.winid ~= win or mouse.line ~= vim.api.nvim_win_get_cursor(win)[1] then return end
+    select_entry()
   end, { buffer = view })
   vim.keymap.set("n", "d", function()
     if navigate(selected(), false, true) then clear_preview() end
@@ -689,8 +717,7 @@ local function show(root, origin, directory)
   vim.api.nvim_create_autocmd("CursorMoved", {
     buffer = view,
     callback = function()
-      if state == current and current.preview
-          and vim.api.nvim_win_get_cursor(win)[1] ~= current.preview.line then
+      if state == current and current.preview and selected() ~= current.preview then
         clear_preview()
       end
     end,
@@ -769,6 +796,8 @@ end
 function M.setup(opts)
   config = vim.tbl_extend("force", { width = 52, max_depth = 3, max_results = 30 }, opts or {})
   vim.api.nvim_set_hl(0, "GlanceDefinition", { default = true, link = "Function" })
+  vim.api.nvim_set_hl(0, "GlancePaneBorder", { default = true, link = "FloatBorder" })
+  vim.api.nvim_set_hl(0, "GlanceWalkthroughDescription", { default = true, fg = "#FFFFFF", ctermfg = 15 })
   vim.api.nvim_set_hl(0, "GlanceCall", { default = true, link = "Special" })
   vim.api.nvim_set_hl(0, "GlanceSection", { default = true, link = "Type" })
   vim.api.nvim_set_hl(0, "GlanceOutgoing", { default = true, fg = "#4FC3F7", bold = true })

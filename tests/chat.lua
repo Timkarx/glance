@@ -1,5 +1,7 @@
 vim.opt.runtimepath:append(vim.fn.getcwd())
 vim.o.lines, vim.o.columns = 52, 90
+local editor = vim.api.nvim_get_current_win()
+vim.wo[editor].statusline = "%f %l,%c"
 vim.cmd("botright 32vnew")
 local tree = vim.api.nvim_get_current_win()
 local ui = require("glance.chat")
@@ -7,6 +9,8 @@ local chat = ui.open(tree)
 vim.api.nvim_win_set_height(chat.win, 14)
 ui.resize(chat)
 assert(chat.prompt_win and vim.api.nvim_win_get_config(chat.prompt_win).relative == "")
+for _, win in ipairs({ tree, chat.win, chat.prompt_win }) do assert(vim.wo[win].statusline == " ") end
+assert(vim.wo[editor].statusline == "%f %l,%c")
 assert(vim.api.nvim_get_current_win() == tree)
 
 local question

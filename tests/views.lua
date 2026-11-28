@@ -12,9 +12,18 @@ end
 local items = { { label = "Type", location = loc }, { label = "Member", location = { path = loc.path, line = 3 } } }
 local groups = build("locations", { locations = items }).children
 assert(#groups == 1 and #groups[1].children == 2)
-assert(groups[1].children[2].children[1].name == "int value;")
+assert(groups[1].children[2].detail == "3  int value;")
 local steps = build("walkthrough", { steps = items }).children
-assert(steps[2].name == "2. Member" and steps[2].line == 3)
+assert(steps[2].description == "Member" and steps[2].line == 3)
+local item = { symbol = "Pair", label = "Stores the fields", environment = "Server",
+  location = { path = loc.path, startLine = 1, endLine = 4 } }
+local step = build("walkthrough", { steps = { item } }).children[1]
+local entry = build("locations", { locations = { item } }).children[1].children[1]
+assert(entry.name == "Pair" and entry.description == "Stores the fields" and entry.detail == "1–4  struct Pair {")
+assert(step.name == "1. Pair" and step.description == "Stores the fields" and step.detail == "[Server] " .. loc.path .. ":1–4")
+assert(step.line == 1 and step.end_line == 4)
+item.location.endLine = 5
+assert(build("locations", { locations = { item } }).children[1].children[1].kind == "section")
 local diagram = build("diagram", { nodes = { { id = "a", label = "A" }, { id = "b", label = "B", location = loc } },
   edges = { { from = "a", to = "b", label = "contains" } } })
 assert(diagram.children[1].children[1].path == vim.uv.fs_realpath(path))
